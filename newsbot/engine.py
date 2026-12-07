@@ -18,7 +18,7 @@ from .interactions import (boolean_setting, edit_footer, expand_command, feed_co
 from .media import distinct_images, prepare_video
 from .moderation import process_removals, purge_command, reply_cleanup_command
 from .publishing import FOOTER_FIELDS, model_label, recorded_message, render_news
-from .signal import direct_recipient
+from .signal import SignalNotSent
 from .storymute import muted_story, storymute_command
 from .version import VERSION
 
@@ -36,8 +36,6 @@ class Engine:
         self.purge_previews = {}
         self.recap_cache = {}
         self.last_recap_attempt = 0
-        self.dm_tests = {}
-        self.last_dm_test = 0
         self.signal_changes = asyncio.Lock()
 
     @property
@@ -71,8 +69,6 @@ class Engine:
             return await why_command(self, context, scope)
         if name == "/expand":
             return await expand_command(self, source, context, scope)
-        if name == "/dmtest":
-            return await self.dm_test(arg, source, context, scope, now)
         if name == "/images":
             return numeric_toggle_setting(self, arg, "include_images", name, "🖼️ Feed images",
                                           ("min", "image_min_score"), 0, 100,
@@ -200,32 +196,6 @@ class Engine:
             if self.pool_error:
                 message.line().line("⚠️ " + self.pool_error, "ITALIC")
             return message.build()
-        return None
-
-    async def dm_test(self, arg, source, context, scope, now):
-        recipient = direct_recipient(context.get("dm_recipient"))
-        at = context.get("event_at")
-        if (source == "web" or not scope[0] or context.get("group") != scope[0] or not recipient
-                or type(at) is not int or abs(now - at / 1000) > 600):
-            return None
-        if arg:
-            return notice("⚠️ Use /dmtest without a recipient or any text.")
-        if now - self.last_dm_test < 4 or now - self.dm_tests.get(recipient, 0) < 60:
-            return None
-        self.dm_tests = {key: value for key, value in self.dm_tests.items() if now - value < 60}
-        self.dm_tests[recipient], self.last_dm_test = now, now
-        try:
-            author = await self.signal.resolve_account()
-            incoming = context.get("signal_account")
-            if incoming and not await self.signal.owns((incoming,)):
-                return None
-            if self.maintenance or scope != self.scope or await self.signal.owns((recipient,)):
-                return None
-            if not self.maintenance:
-                await self.signal.send_dm_test(recipient, scope, author)
-        except Exception:
-            self.store.event("signal", "Direct message test unconfirmed; not retried automatically")
-            return notice("⚠️ Direct test not confirmed. Check Signal before trying again.")
         return None
 
     async def process(self):
@@ -429,9 +399,6 @@ class Engine:
                 if mute := muted_story(self, item, item["summary"]):
                     self.store.update_item(item["id"], status="skipped", reason=f"🔕 Story muted · #{mute['id']}")
                     return
-                sent = self.hour_count()
-                if sent >= c["max_posts_per_hour"]:
-                    return
                 if definition is not None:
                     definition = next((m for m in c["models"] if m["name"] == item["model"] and m["provider"] == provider), None)
                     if not definition:
@@ -442,36 +409,51 @@ class Engine:
                      "video_rejected": video_attempt and not video}
             photos = photos if self.media_enabled(item, "image") else []
             video = video if self.media_enabled(item, "video") else None
-            await self.send_news(item, c, definition, sent, photos, video, media)
+            await self.send_news(item, self.config.data, definition, photos, video, media)
 
-    async def send_news(self, item, c, definition, sent, photos, video, media):
-        attachments = ([video] if video else []) + photos
-        message = render_news(item, c, self.pool, definition, sent)
-        rendered = recorded_message(message, c["footer_score"] and not item["route"], bool(photos), c["footer_age"])
+    async def send_news(self, item, c, definition, photos, video, media):
+        author = getattr(self.signal, "current_account", "")
+        author = author if isinstance(author, str) else ""
+        scope = self.scope
         media = media | {"photos_submitted": len(photos), "video_submitted": bool(video)}
         media_result = json.dumps(media) if media["photos_found"] or media["video_found"] else ""
-        if not self.store.update_item(item["id"], expected_status="outbox", status="sending", media_result=media_result):
+        reservation = self.store.reserve_post_slot(item, c, author, media_result, time.time())
+        if reservation is None:
             return
+        slot, sent = reservation
+        attachments = ([video] if video else []) + photos
         try:
-            author = getattr(self.signal, "current_account", "")
-            scope = self.scope
+            message = render_news(item, c, self.pool, definition, sent)
+            rendered = recorded_message(message, c["footer_score"] and not item["route"], bool(photos), c["footer_age"])
+        except Exception:
+            self.store.finish_post_slot(slot, item["id"], time.time(), release=True, status="uncertain",
+                                        reason="Could not format the post; no Signal send was attempted.")
+            raise
+        try:
             result = await self.signal.send(message, attachment=attachments) if attachments else await self.signal.send(message)
+        except Exception as error:
+            # Network timeouts/partial sends cannot prove non-delivery. Require human review.
+            now = time.time()
+            receipt = {}
+            if getattr(error, "delivered_some", False):
+                receipt = dict(sent_at=now, signal_timestamp=str(error.signal_timestamp), rendered=rendered,
+                               sent_account=author or getattr(self.signal, "current_account", ""))
+            definite = isinstance(error, SignalNotSent)
+            reason = ("Signal connection failed before sending; dashboard can requeue or dismiss." if definite else
+                      "Signal delivery unconfirmed. Check group; dashboard can requeue or dismiss.")
+            self.store.finish_post_slot(slot, item["id"], now, release=definite, status="uncertain",
+                                        reason=reason, **receipt)
+            self.store.event("warning", "Signal delivery unconfirmed; item moved to uncertain, not retried automatically")
+        else:
+            now = time.time()
             timestamp = result.get("timestamp", "") if isinstance(result, dict) else ""
             if not author and scope == self.scope:
                 author = getattr(self.signal, "current_account", "")
-            media_result = json.dumps(media | {"photos_attached": len(photos), "video_attached": bool(video)}) if media_result else ""
-            self.store.update_item(item["id"], status="sent", sent_at=time.time(), signal_timestamp=str(timestamp),
-                                   rendered=rendered, sent_account=author if isinstance(author, str) else "",
-                                   media_result=media_result)
-        except Exception as error:
-            # Network timeouts/partial sends cannot prove non-delivery. Require human review.
-            receipt = {}
-            if getattr(error, "delivered_some", False):
-                receipt = dict(sent_at=time.time(), signal_timestamp=str(error.signal_timestamp), rendered=rendered,
-                               sent_account=author or getattr(self.signal, "current_account", ""))
-            self.store.update_item(item["id"], status="uncertain", **receipt,
-                                   reason="Signal delivery unconfirmed. Check group; dashboard can requeue or dismiss.")
-            self.store.event("warning", "Signal delivery unconfirmed; item moved to uncertain, not retried automatically")
+            if media_result:
+                media_result = json.dumps(media | {"photos_attached": len(photos), "video_attached": bool(video)})
+            self.store.finish_post_slot(slot, item["id"], now, status="sent", sent_at=now,
+                                        signal_timestamp=str(timestamp), rendered=rendered,
+                                        sent_account=author if isinstance(author, str) else "", media_result=media_result)
 
     async def run(self):
         async with asyncio.TaskGroup() as group:
@@ -507,6 +489,7 @@ class Engine:
         self.purge_previews = {key: value for key, value in self.purge_previews.items() if now - value[2] <= 300}
         if not self.maintenance and self.store.maintenance_due("article-cleanup", 3600):
             n = self.store.cleanup(self.config.data)
+            self.store.execute("DELETE FROM post_slots WHERE pending=0 AND at<=?", (now - 3600,))
             self.store.mark_maintenance("article-cleanup")
             if n:
                 self.store.event("cleanup", f"Automatically removed {n} eligible local article records; Signal messages untouched")

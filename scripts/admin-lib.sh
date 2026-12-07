@@ -5,6 +5,22 @@ DATA=/var/lib/signal-news-bot
 BACKUPS=/var/backups/signal-news-bot
 UNITS=(signal-news-signal.service signal-news-bot.service)
 
+select_signal_runtime() {
+  local runtime=$2
+  if [[ -z $runtime ]]; then
+    if [[ -f $1 ]] && grep -qx 'SIGNAL_RUNTIME=jvm' "$1"; then
+      runtime=jvm
+    else
+      runtime=native
+    fi
+  fi
+  if [[ $runtime != native && $runtime != jvm ]]; then
+    echo 'SIGNAL_RUNTIME must be native or jvm.' >&2
+    return 1
+  fi
+  echo "$runtime"
+}
+
 stop_services() {
   systemctl stop "${UNITS[@]}"
 }

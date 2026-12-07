@@ -4,9 +4,7 @@ set -euo pipefail
 umask 077
 SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 source "$SOURCE/scripts/admin-lib.sh"
-SIGNAL_RUNTIME=${SIGNAL_RUNTIME:-native}
 if [[ $EUID -ne 0 ]]; then echo 'Run this installer as root (sudo bash install.sh).' >&2; exit 1; fi
-if [[ $SIGNAL_RUNTIME != native && $SIGNAL_RUNTIME != jvm ]]; then echo 'SIGNAL_RUNTIME must be native or jvm.' >&2; exit 1; fi
 if [[ $(uname -m) != x86_64 || ! -f /etc/debian_version ]] || ! command -v systemctl >/dev/null; then
   echo 'This installer requires Debian 12+ x86_64 with systemd.' >&2; exit 1
 fi
@@ -20,6 +18,7 @@ elif [[ -d $ROOT/newsbot && ! -L $ROOT/current ]]; then
 fi
 exec 9>/run/lock/signal-news-bot.lock
 flock -n 9 || { echo 'Another newsbot administration operation is running.' >&2; exit 1; }
+SIGNAL_RUNTIME=$(select_signal_runtime "$ROOT/current/runtime.env" "${SIGNAL_RUNTIME:-}")
 VERSION=$(cat "$SOURCE/VERSION")
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid release VERSION.' >&2; exit 1; }
 echo "Installing Signal News Bot $VERSION ($SIGNAL_RUNTIME). Existing configuration/data will be preserved."

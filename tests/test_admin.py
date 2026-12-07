@@ -60,6 +60,19 @@ activate_release() {{ ln -sfn "$1" "$ROOT/current"; }}
     def shell(self, command):
         return subprocess.run(["bash", "-c", self.prefix + command], capture_output=True, text=True)
 
+    def test_upgrade_inherits_signal_runtime_and_explicit_override_wins(self):
+        result = self.shell("""
+select_signal_runtime "$ROOT/no-runtime.env" ''
+select_signal_runtime "$ROOT/current/runtime.env" ''
+printf 'SIGNAL_RUNTIME=jvm\\nSIGNAL_BIN=/not/executed\\n' > "$ROOT/current/runtime.env"
+select_signal_runtime "$ROOT/current/runtime.env" ''
+select_signal_runtime "$ROOT/current/runtime.env" native
+select_signal_runtime "$ROOT/current/runtime.env" invalid
+""")
+        self.assertEqual(result.stdout.splitlines(), ["native", "native", "jvm", "native"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be native or jvm", result.stderr)
+
     def test_snapshot_restore_preserves_keys_history_and_pauses_news(self):
         result = self.shell("""
 snapshot_data test

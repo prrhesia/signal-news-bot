@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from newsbot.storymute import muted_story
 from test_bot import decision
 from test_release_105 import NOW, SignalFixture
 from test_release_109 import article, match
@@ -44,6 +45,29 @@ class EditorialContinuity(unittest.TestCase):
 
 
 class DeliveryContinuity(SignalFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_retitled_feed_copy_honors_mute_without_hiding_a_changed_outcome(self):
+        self.config.update(story_mute=True)
+        titles = (
+            "Riverton river tunnel closes after flood damages its intake gate",
+            "Flood at the intake gate shuts Riverton river tunnel",
+        )
+        detail = ("Riverton river tunnel crews sealed the intake gate as flood waters swept debris through "
+                  "the pump chamber and knocked out the control panel.")
+        for index, (earlier, later) in enumerate((titles, titles[::-1]), 1):
+            with self.subTest(earlier=earlier):
+                self.store.execute("DELETE FROM story_mutes")
+                prior = self.posted(earlier, age=index)
+                await self.react(f"reader-{index}", prior["signal_timestamp"], "❌")
+                self.store.execute("UPDATE items SET description=? WHERE id=?", (detail, prior["id"]))
+                repeat = article(100, later, 0, detail)
+                updated = dict(repeat, title="Riverton river tunnel reopens after crews restore the intake gate",
+                               description="The river tunnel reopened after flood repairs restored the pump chamber.")
+                self.assertTrue(muted_story(self.engine, repeat, ""))
+                self.assertIsNone(muted_story(self.engine, updated, ""))
+                earlier_article = article(101, earlier, 0, detail)
+                self.assertIsNotNone(match(earlier_article, repeat, True))
+                self.assertIsNone(match(earlier_article, updated, True))
+
     async def test_precise_older_event_is_not_crowded_out_of_the_local_guard(self):
         prior = self.posted(APPROVAL)
         self.store.execute("UPDATE items SET published=?,sent_at=?,description='' WHERE id=?",

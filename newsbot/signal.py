@@ -1,6 +1,5 @@
 import asyncio
 import json
-import re
 import time
 import uuid
 
@@ -31,16 +30,8 @@ def confirmed_result(result, deletion=False):
     return result
 
 
-def direct_recipient(source):
-    if not isinstance(source, str):
-        return ""
-    if re.fullmatch(r"\+[1-9]\d{6,14}", source, flags=re.ASCII):
-        return source
-    try:
-        parsed = uuid.UUID(source)
-    except (ValueError, AttributeError):
-        return ""
-    return str(parsed) if parsed.int and source.casefold() == str(parsed) else ""
+class SignalNotSent(SignalError):
+    """No send request reached Signal."""
 
 
 class Signal:
@@ -115,7 +106,7 @@ class Signal:
 
     async def send(self, message, attachment=None, edit_timestamp=None, *, quote=None):
         if not self.config.data["group_id"]:
-            raise SignalError("No group selected")
+            raise SignalNotSent("No group selected")
         params = {"groupId": self.config.data["group_id"], "message": str(message)}
         if isinstance(message, SignalText) and message.styles:
             params["textStyle"] = list(message.styles)
@@ -126,17 +117,10 @@ class Signal:
         if quote:
             timestamp, author, body = quote
             params.update(quoteTimestamp=int(timestamp), quoteAuthor=author, quoteMessage=body)
-        return confirmed_result(await self.rpc("send", params))
-
-    async def send_dm_test(self, recipient, scope, author):
-        selected = await self.resolve_account()
-        recipient = direct_recipient(recipient)
-        if (not recipient or not self.connected or not scope[0] or not author or selected != author
-                or scope != (self.config.data["group_id"], self.config.data["signal_account"])
-                or recipient.casefold() in self.account_ids.get(selected.casefold(), {selected.casefold()})):
-            raise SignalError("Direct test is no longer eligible")
-        return confirmed_result(await self.rpc("send", {
-            "recipient": [recipient], "message": "✅ Signal News Bot direct message test."}))
+        try:
+            return confirmed_result(await self.rpc("send", params))
+        except aiohttp.ClientConnectorError as error:
+            raise SignalNotSent("Could not connect to Signal") from error
 
     async def remote_delete(self, target, scope, author):
         selected = await self.resolve_account()
@@ -197,11 +181,6 @@ class Signal:
         if is_reaction:
             return "/_reaction", source, {"group": group, "event_at": timestamp, "reaction": reaction}
         cmd = body.partition(" ")[0].casefold()
-        if cmd == "/dmtest":
-            recipient = (direct_recipient(envelope.get("sourceUuid")) or direct_recipient(envelope.get("sourceNumber"))
-                         or direct_recipient(envelope.get("source")))
-            return body[:2500], source, {"group": group, "event_at": timestamp, "dm_recipient": recipient,
-                                        "signal_account": incoming_account if isinstance(incoming_account, str) else account}
         if cmd in {"/why", "/expand"}:
             quote = message.get("quote")
             return body[:2500], source, {"group": group, "quote": quote if isinstance(quote, dict) else {}}

@@ -298,7 +298,7 @@ class Relay(SignalFixture, unittest.IsolatedAsyncioTestCase):
             rpc.assert_not_awaited()
             model.assert_not_awaited()
 
-    async def test_dmtest_targets_only_event_sender_never_other_groups_or_web(self):
+    async def test_removed_dmtest_does_not_send(self):
         sender = "7a67c345-b595-4b70-bc5d-790ae2370fa2"
 
         def event(body, group, offset=0):
@@ -308,20 +308,10 @@ class Relay(SignalFixture, unittest.IsolatedAsyncioTestCase):
             return {"account": "test-bot", "envelope": {"sourceUuid": sender,
                     "timestamp": NOW * 1000 + offset, "dataMessage": payload}}
 
-        self.assertIsNone(self.signal.incoming(event("/dmtest", "another-group")))
         self.assertIsNone(self.signal.incoming(event("/dmtest", "")))
-        self.assertIsNone(await self.engine.command("/dmtest"))
-        one = self.signal.incoming(event("/dmtest", self.group))
-        self.assertIsNone(self.signal.incoming(event("/dmtest", self.group)))
-        self.config.update(mode="preview")
-        with patch.object(self.signal, "rpc", AsyncMock(return_value={"timestamp": NOW * 1000})) as rpc:
-            self.assertIsNone(await self.engine.command(*one))
-            self.clock.return_value += 5
-            self.assertIn("without a recipient", await self.engine.command(
-                *self.signal.incoming(event("/dmtest someone-else", self.group, 1))))
-            rpc.assert_awaited_once()
-        self.assertEqual(rpc.await_args.args, ("send", {"recipient": [sender],
-                              "message": "✅ Signal News Bot direct message test."}))
+        with patch.object(self.signal, "rpc", AsyncMock()) as rpc:
+            await self.engine.command(*self.signal.incoming(event("/dmtest", self.group)))
+            rpc.assert_not_awaited()
 
     async def test_search_settings_are_csrf_protected_and_do_not_render_the_key(self):
         app = create_app(self.config, self.store, self.pool, self.signal, self.engine)

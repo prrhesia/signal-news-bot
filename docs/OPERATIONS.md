@@ -34,10 +34,11 @@ An output-validation error is different from a network timeout, TLS error or HTT
 `/footer` lists the independent switches: `model`, `usage`, `age`, `source`,
 `hourly` and `score`. `/footer hourly on` shows **post slots used** in the
 rolling hour for this group/account, including this one (`📰 1/30` on the
-first post). A receipt with at least one successful recipient uses a slot
-even if delivery to the group is uncertain. A timeout with no positive
-receipt does not. `/queue` shows the same running count. Emergency posts
-may push it past the limit. `/footer score on` shows `🎯 86`
+first post). A slot is reserved before the send and survives restart. A
+partial receipt or timeout keeps the slot even when delivery is uncertain;
+a definite failure to connect releases it. `/queue` shows the same count.
+Emergency posts may exceed the limit and still count toward it. Command
+replies don't use post slots. `/footer score on` shows `🎯 86`
 (relevance, not truth). `187/900 calls` is the bot’s remaining daily
 attempts for the generating alias, not the provider balance.
 Age is the last footer line and comes from the feed timestamp, not the start of
@@ -97,7 +98,6 @@ did not identify the model. Footer preferences otherwise affect only future send
 /feedback weight 3
 /why
 /expand
-/dmtest
 /storymute on
 /storymute list
 /storymute edit 123 2h
@@ -186,10 +186,6 @@ stories are not automatically re-analyzed; use the dashboard for individual retr
   If a reply is missing, check the private dashboard's **Operational events**
   for the `expansion` event: it distinguishes feed-only replies, search
   configuration and quota, provider availability, citation checks, and Signal.
-- Send `/dmtest` without arguments in the configured group. The bot sends a
-  fixed test message directly to you, even in preview, with no group success
-  reply. It rejects other recipients, limits repeat requests, and never
-  retries an unconfirmed send. Incoming DMs and bot-to-bot commands stay disabled.
 - `/storymute on` separately enables ❌ on confirmed posts less than 24 hours old.
   It suppresses close matches of the same development for 24 hours and adds a
   `🔕 Story muted` marker when the post can still be edited. `/storymute list`
@@ -326,10 +322,10 @@ pre-analysis skips and direct forwards don't have that input record.
 
 ```bash
 cd /root &&
-  sha256sum -c signal-news-bot-1.1.0.tar.gz.sha256 &&
-  mkdir newsbot-update-1.1.0 &&
-  tar -xzf signal-news-bot-1.1.0.tar.gz -C newsbot-update-1.1.0 &&
-  newsbotctl update /root/newsbot-update-1.1.0/signal-news-bot &&
+  sha256sum -c signal-news-bot-1.1.5.tar.gz.sha256 &&
+  mkdir newsbot-update-1.1.5 &&
+  tar -xzf signal-news-bot-1.1.5.tar.gz -C newsbot-update-1.1.5 &&
+  newsbotctl update /root/newsbot-update-1.1.5/signal-news-bot &&
   newsbotctl doctor &&
   cat /opt/signal-news-bot/current/VERSION
 ```
@@ -423,8 +419,9 @@ Do not expose Signal RPC port 7583 (it is unauthenticated), or expose dashboard 
 
 ### Native compatibility fallback
 
-Native signal-cli is an upstream experimental build. If necessary, free additional
-RAM first, then install a JVM-backed release:
+Native signal-cli is an upstream experimental build that requires x86-64-v3
+CPU features. Some VPSs don't expose them even when Debian 13 and Python
+3.13 are otherwise working. Use the JVM runtime on those hosts:
 
 ```bash
 SIGNAL_RUNTIME=jvm newsbotctl update /root/newsbot-update/signal-news-bot
@@ -432,5 +429,6 @@ SIGNAL_RUNTIME=jvm newsbotctl update /root/newsbot-update/signal-news-bot
 
 This downloads a private Java 25 runtime, without changing system Java. Signal's
 JVM heap is 256 MiB and total process cap 768 MiB; this fallback needs more headroom.
-Default installs/updates select native. Signal tooling must stay current with
+Fresh installs default to native unless overridden. Upgrades preserve the
+current runtime unless `SIGNAL_RUNTIME` is explicitly set. Signal tooling must stay current with
 server changes; releases older than roughly three months can stop working.

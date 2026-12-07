@@ -72,6 +72,13 @@ class Store:
           item_id INTEGER PRIMARY KEY, account TEXT NOT NULL, requested REAL NOT NULL, state TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS withdrawals_queued ON withdrawals(requested,item_id) WHERE state='queued';
         CREATE TABLE IF NOT EXISTS expansion_search (day TEXT PRIMARY KEY, requests INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS post_slots (
+          id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, group_id TEXT NOT NULL,
+          selector TEXT NOT NULL, account TEXT NOT NULL, at REAL NOT NULL,
+          pending INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS post_slots_scope ON post_slots(group_id,selector,at);
+        CREATE INDEX IF NOT EXISTS post_slots_item ON post_slots(item_id);
+        CREATE INDEX IF NOT EXISTS post_slots_expiry ON post_slots(at);
         """)
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(items)")}
         for name in ("provider", "actual_model", "image_url", "decision", "rendered", "sent_account",
@@ -99,10 +106,22 @@ class Store:
             if name not in usage_columns:
                 self.db.execute(f"ALTER TABLE usage ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
         self.db.execute("PRAGMA user_version=1")
+        # Backfill the live legacy window so requeueing or dismissing an older
+        # partial receipt during an upgrade cannot free an already used slot.
+        self.db.execute("""INSERT INTO post_slots(item_id,group_id,selector,account,at)
+            SELECT i.id, json_extract(i.rules,'$.group_id'),
+                COALESCE(json_extract(i.rules,'$.signal_account'),''), COALESCE(i.sent_account,''), i.sent_at
+            FROM items i
+            WHERE i.status IN ('sent','uncertain') AND (i.status='sent' OR i.signal_timestamp!='')
+              AND i.sent_at>? AND json_valid(i.rules)
+              AND json_extract(i.rules,'$.group_id')!=''
+              AND NOT EXISTS (SELECT 1 FROM post_slots WHERE item_id=i.id)""", (time.time() - 3600,))
         self.db.commit()
         # A process interrupted during send may have delivered its message. Do not resend blindly.
         if recover:
-            self.execute("UPDATE items SET status='uncertain', reason='Restart interrupted send; check group before retrying' WHERE status='sending'")
+            with self.db:
+                self.db.execute("UPDATE post_slots SET pending=0 WHERE pending=1")
+                self.db.execute("UPDATE items SET status='uncertain', reason='Restart interrupted send; check group before retrying' WHERE status='sending'")
             self.execute("UPDATE withdrawals SET state='unconfirmed' WHERE state='sending'")
             self.execute("UPDATE withdrawals SET state='skipped' WHERE state='queued'")
 
@@ -164,12 +183,42 @@ class Store:
             return 0
         now = time.time() if now is None else now
         scope, params = sql_scope(config)
-        # A mixed receipt with a successful recipient can already be visible.
-        # It uses a slot without becoming a confirmed group delivery.
-        return self.one(f"""SELECT COUNT(*) AS n FROM items
+        # Keep known legacy sends in the window during upgrade. New attempts
+        # are counted independently of article status, including after requeue.
+        return self.one(f"""SELECT
+            (SELECT COUNT(*) FROM post_slots WHERE group_id=? AND selector=? AND (at>? OR pending=1)
+                AND (?='' OR account='' OR account=?)) +
+            (SELECT COUNT(*) FROM items
             WHERE status IN ('sent','uncertain') AND (status='sent' OR signal_timestamp!='')
             AND sent_at>? AND sent_at<=? AND {scope}
-            AND (?='' OR sent_account='' OR sent_account=?)""", (now - 3600, now, *params, account, account))["n"]
+            AND (?='' OR sent_account='' OR sent_account=?)
+            AND NOT EXISTS (SELECT 1 FROM post_slots WHERE item_id=items.id)) AS n""",
+                        (*params, now - 3600, account, account, now - 3600, now, *params, account, account))["n"]
+
+    def reserve_post_slot(self, item, config, account, media_result, now):
+        with self.db:
+            # Acquire the write lock before reading the shared rolling count.
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            used = self.post_slots_last_hour(config, account, now)
+            if used >= config["max_posts_per_hour"] and item["route"] != "emergency":
+                return None
+            claimed = self.db.execute("""UPDATE items SET status='sending',media_result=?
+                WHERE id=? AND status='outbox' AND route=?""", (media_result, item["id"], item["route"]))
+            if not claimed.rowcount:
+                return None
+            slot = self.db.execute("INSERT INTO post_slots(item_id,group_id,selector,account,at,pending) VALUES(?,?,?,?,?,1)",
+                                   (item["id"], config["group_id"], config["signal_account"], account, now))
+            return slot.lastrowid, used
+
+    def finish_post_slot(self, slot, item_id, now, *, release=False, **values):
+        with self.db:
+            if release:
+                self.db.execute("DELETE FROM post_slots WHERE id=?", (slot,))
+            else:
+                self.db.execute("UPDATE post_slots SET at=?,pending=0 WHERE id=?", (now, slot))
+            # update_item commits, including the slot change above, as one unit.
+            self.update_item(item_id, expected_status="sending", **values)
 
     @staticmethod
     def article_digests(feed_id, guid, url):

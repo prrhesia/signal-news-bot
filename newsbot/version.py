@@ -3,6 +3,13 @@ from pathlib import Path
 
 VERSION = (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip()
 RELEASES = {
+    "1.1.5": ("Tempo", (
+        "📰 Reserve rolling-hour news slots before sending, even across restarts",
+        "🔕 Match retitled feed coverage against recent posts and active story mutes",
+        "☕ Keep the installed Signal runtime on upgrade, including Java on Debian 13",
+        "⚡ Compare each candidate against its active mutes in one pass",
+        "💬 Retire the direct-message test command",
+    )),
     "1.1.0": ("Continuity", (
         "🎯 Compare clear rewrites against several days of coverage",
         "🔕 Check active story mutes before asking the editor",

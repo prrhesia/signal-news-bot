@@ -56,7 +56,8 @@ ALIASES = {
     "overturned": "overturn", "overturns": "overturn", "dismissed": "dismiss", "dismisses": "dismiss",
     "cancelled": "cancel", "canceled": "cancel", "suspended": "suspend", "rescinded": "revoke",
     "recovered": "restore", "recovery": "restore", "resolved": "restore", "resumed": "restore",
-    "shut": "closed", "closes": "closed", "closure": "closed", "reopens": "reopen", "reopened": "reopen",
+    "shut": "closed", "shuts": "closed", "closes": "closed", "closure": "closed",
+    "reopens": "reopen", "reopened": "reopen",
     "renamed": "rename", "appoints": "appoint", "appointed": "appoint", "taps": "appoint",
 }
 CHANGES = set("""confirm deny restore recovery recovered resumes resumed expands expanded correction corrected
@@ -509,12 +510,15 @@ def local_duplicate(item, summary, candidates, *, before_ai=False):
     for row, old_title, old_text in candidates:
         if row["id"] == item["id"]:
             continue
-        # Exact syndication can be recognized even outside the event time window.
-        # Matching titles alone or truncated descriptions can hide an update.
         if (len(title) >= 4 and 50 <= len(description) < 700 and item["title"] == row["title"]
                 and description == row.get("description")):
             return row
         old_body = description_terms(row)
+        # Publishers can retitle the same wire copy. Use distinctive, matching
+        # feed details and require common headline evidence too.
+        if (body == old_body and len(body - CONTEXT_WORDS) >= 8 and len(title & old_title & body) >= 3
+                and not feed_reports_change(item, row, title | body, old_title | old_body)):
+            return row
         if anchor:
             echo = anchored_echo(anchor, anchored_event(row["title"]), item, row, title | body, old_title | old_body)
             if echo is not None:

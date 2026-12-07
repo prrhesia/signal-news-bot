@@ -28,17 +28,18 @@ def muted_story(engine, item, summary):
     if not rows:
         return None
     title = terms(item["title"])
+    feed_words = title | description_terms(item)
+    candidates = []
     for row in rows:
         old_title = terms(row["title"])
         if row["id"] == item["id"]:
             return row
         if len(title) >= 5 and title == old_title:
-            if not feed_reports_change(item, row, title | description_terms(item), old_title | description_terms(row)):
+            if not feed_reports_change(item, row, feed_words, old_title | description_terms(row)):
                 return row
-            continue  # A reused headline may hide a correction or recovery in the feed.
-        if match := local_duplicate(item, summary, [(row, old_title, terms(row["summary"]))]):
-            return match
-    return None
+            continue
+        candidates.append((row, old_title, terms(row["summary"])))
+    return local_duplicate(item, summary, candidates)
 
 
 def editable_marker(row, now):

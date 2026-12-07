@@ -51,7 +51,7 @@ for script in install.sh scripts/*.sh scripts/newsbotctl scripts/signal-cli-run;
 .venv/bin/python -m newsbot --data ./dev-data serve --port 8787
 ```
 
-Use Python 3.11+; Debian 12's Python 3.11 is a test target. Optional developer tools
+Use Python 3.11+; Debian 12's Python 3.11 and Debian 13's Python 3.13 are test targets. Optional developer tools
 `ruff` and `pip-audit` are not installed on the VPS by the runtime installer.
 
 Tests use temporary SQLite databases and mock RSS/AI/Signal HTTP services. Include

@@ -1,5 +1,32 @@
 # Release verification
 
+## 1.1.5 Tempo — 2026-12-06
+
+- 182 tests passed from source and the extracted installer on CPython
+  3.11.17, 3.13.17, and 3.14.10. The same suite also passed in Debian 13.8
+  with its Python 3.13.5 and
+  binary-only pinned dependencies. ShellCheck passed in the container.
+  Runtime selection was tested with synthetic native and JVM release
+  metadata; the container did not run the systemd installer or Signal.
+- `tests/test_hourly_counter.py` covers a shared ten-post cap, ambiguous
+  and partial receipts, definite non-sends, an in-flight reservation,
+  restart, rolling expiry, scope and emergency bypass. The editorial
+  fixture checks retitled feed copies and a real change in both orders.
+- The checksum-verified Continuity installer seeded the upgrade fixture.
+  Tempo preserved all 16 predecessor tables (with expected interrupted-send
+  recovery), exact configuration, synthetic account state and vote
+  adjustment. Known pre-upgrade receipts use slots after a dismissal.
+  SQLite integrity passed; schema version remains 1.
+- Three matched mock runs of `tests/benchmark_editorial.py` on Python 3.13
+  screened 60 items in two requests on each release, averaging 12,226
+  input bytes per request on both. Median measured selection time was
+  0.873 s → 0.861 s, with roughly 57 MiB peak Python RSS on both. The
+  runtime difference is within run variation. This is a mock workload,
+  not a Debian VPS or JVM resource measurement.
+- Ruff, individual Bash syntax, and pinned dependency compatibility checks
+  passed. The pinned Python 3.13 runtime audit reported no known
+  vulnerabilities. No production data, live posting, provider calls or VPS access.
+
 ## 1.1.0 Continuity — 2026-11-27
 
 - 176 source tests passed on CPython 3.11.17 and 3.14.10 with pinned wheels.

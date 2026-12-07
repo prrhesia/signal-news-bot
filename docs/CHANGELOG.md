@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.5 — Tempo
+
+- Enforce one persistent rolling-hour cap across normal and instant news.
+  Reserve a SQLite slot before Signal delivery. Timeouts and other ambiguous
+  sends keep their slots; a definite failure to connect releases the slot.
+  `/queue` and the footer use the same count. Emergency mode still bypasses
+  the limit, and its posts count toward it.
+- Recognize retitled syndicated coverage with matching headline and feed
+  evidence. Compare active mutes in one pass, preserving material updates.
+- Preserve the installed Signal runtime on upgrade. For Debian 13 hosts
+  whose CPU lacks the required native features, use Python 3.13 and
+  `SIGNAL_RUNTIME=jvm` with the installer's managed Java.
+- Remove the `/dmtest` command. Group-only command and reaction handling
+  continue as before.
+
 ## 1.1.0 — Continuity
 
 - Keep strongly identified rewrites from resurfacing days later. Favor matching

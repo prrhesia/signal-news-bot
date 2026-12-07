@@ -29,16 +29,16 @@ source, not GitHub's automatic **Source code** archive. **On your computer**, ru
 this from the download folder and replace the destination with your VPS address:
 
 ```bash
-scp signal-news-bot-1.1.0.tar.gz signal-news-bot-1.1.0.tar.gz.sha256 root@YOUR_VPS_IP:~/
+scp signal-news-bot-1.1.5.tar.gz signal-news-bot-1.1.5.tar.gz.sha256 root@YOUR_VPS_IP:~/
 ```
 
 **On the VPS, as root:**
 
 ```bash
-sha256sum -c signal-news-bot-1.1.0.tar.gz.sha256 &&
-  mkdir newsbot-install-1.1.0 &&
-  tar -xzf signal-news-bot-1.1.0.tar.gz -C newsbot-install-1.1.0 &&
-  cd newsbot-install-1.1.0/signal-news-bot &&
+sha256sum -c signal-news-bot-1.1.5.tar.gz.sha256 &&
+  mkdir newsbot-install-1.1.5 &&
+  tar -xzf signal-news-bot-1.1.5.tar.gz -C newsbot-install-1.1.5 &&
+  cd newsbot-install-1.1.5/signal-news-bot &&
   bash install.sh
 ```
 
@@ -50,6 +50,11 @@ firewall, swap or system Java. Save the random dashboard password it prints.
 If an existing unrelated `newsbot` account/path/helper is detected, it refuses to
 overwrite it. If installation fails, keep the error output; do not repeatedly
 register your number or manually delete account data.
+
+On Debian 13 with Python 3.13, if the VPS CPU doesn't expose x86-64-v3,
+replace `bash install.sh` above with `env SIGNAL_RUNTIME=jvm bash install.sh`.
+This uses the installer's managed Java 25 rather than changing system Java.
+The JVM Signal unit has a 768 MiB memory cap; check available headroom first.
 
 ## 2. Register the bot directly on the VPS
 

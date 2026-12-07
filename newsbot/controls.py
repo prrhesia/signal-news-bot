@@ -61,7 +61,6 @@ HELP_SECTIONS = [
         ("/cleanup preview", "Preview up to 1,000 eligible local deletions"),
         ("/cleanup confirm", "Confirm your preview within 5 minutes")]),
     ("💬 Signal chat", [
-        ("/dmtest", "Send a fixed test message privately to the requesting group member"),
         ("/replycleanup on|off", "Delete routine bot replies after 3 minutes. Keep /summary and /why."),
         ("/purge 30m", "Preview bot news sent in the last 30 minutes; max 24h. Never targets other people’s messages."),
         ("/purge confirm", "Same member confirms within 5 minutes. Deletes from Signal, not local history."),
@@ -278,7 +277,7 @@ def operational_command(engine, name, arg, source):
         sent = engine.hour_count()
         m.line(f"• Post slots used in the last hour: {sent} / {c['max_posts_per_hour']}")
         if sent >= c["max_posts_per_hour"]:
-            m.line("⏳ Hourly posting limit reached")
+            m.line("⏳ Hourly posting limit reached" + (" · emergency bypass is on" if c["emergency"] else ""))
         if c["paused"]:
             m.line("⏸️ Processing paused")
         if not c["focus"].strip():

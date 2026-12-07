@@ -4,14 +4,15 @@ A self-hosted RSS and Atom news editor for **one trusted Signal group**. It
 uses hosted AI to select on-topic developments, skips repeat coverage, and
 sends short summaries with optional photos or video.
 
-Runs on Debian 12+ x86_64 with Python 3.11+, SQLite, systemd, and native
-`signal-cli`. No Docker, local model, or frontend build is required.
+Runs on Debian 12+ x86_64 (including Debian 13) with Python 3.11+, SQLite,
+systemd, and `signal-cli` (native or Java). No Docker, local model, or
+frontend build is required.
 
 ## Get started
 
 1. Download the versioned **installer** and its `.sha256` file from
-   [Continuity 1.1.0](https://github.com/prrhesia/signal-news-bot/releases/tag/v1.1.0). Don't use
-   GitHub's automatically generated source archive as the installer.
+   [Releases](https://github.com/prrhesia/signal-news-bot/releases). Follow the
+   guide for that version. Don't use GitHub's generated source archive.
 2. Follow the [installation guide](docs/INSTALL.md) to verify the checksum,
    register a dedicated Signal account, and open the dashboard over SSH.
 3. Add [eligible AI providers](docs/PROVIDERS.md), a focus, and public feeds
@@ -34,9 +35,9 @@ subscriptions, history, keys, and account state.
   🔎 for more saved feed details. Optional web fallback adds cited context
   only when there are no unused feed details.
 - **Group controls:** `/status`, `/usage`, `/mode preview`, `/pause`, and
-  `/help`. `/dmtest` sends a fixed, private test reply only to its requester.
+  `/help`. Incoming direct messages don't run commands.
 
-See the [1.1.0 Continuity notes](docs/CHANGELOG.md#110--continuity) for what changed.
+See the [Tempo notes](docs/CHANGELOG.md#115--tempo) for changes in 1.1.5.
 
 ## Privacy and limits
 
