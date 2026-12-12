@@ -79,12 +79,21 @@ must survive. Keep names or incident exceptions out of production rules. Use
 `tests/benchmark_editorial.py` separately for elapsed time, memory, queue
 counts, and prompt bytes.
 
+For worker pickup, use `PYTHONPATH=. python -B tests/benchmark_latency.py 5`.
+Repeat with offsets 1 and 9 on both versions, pointing `PYTHONPATH` at each
+release root and using the same driver. This measures from feed ingestion to
+one mock send, excluding publisher polling and network latency. Compare
+medians, not a single lucky polling boundary. `tests/test_swift.py` covers
+queue age, live backpressure, mixed receipts, event rewrites and recovery.
+
 ## Future changes and migrations
 
 - Keep persistent state outside the release directory. Existing config values win
   over new defaults; do not silently rewrite a user's model list or focus.
 - Keep `VERSION`, the project metadata and release highlights in sync. Relay
-  adds media and expansion state; the compatible base schema version remains 1. Bump schema version for
+  adds media and expansion state. Swift adds nullable `items.requeued_at`;
+  `expanded=2` means queued but unstarted, reset on recovery, while `1`
+  remains committed. The compatible base schema version remains 1. Bump schema version for
   incompatible changes and refuse unsupported newer schemas.
 - Snapshot before migration/activation. Keep old code, its virtual environment and
   runtime reference until their backups are no longer needed.

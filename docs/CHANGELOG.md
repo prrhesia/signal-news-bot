@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.6 — Swift
+
+- Wake the editor on feed intake and the sender on selection. Coalesce nearby
+  arrivals and hold live analysis when the rolling window or ready queue is full.
+- `/queue` shows the oldest wait and next rolling slot. `/queueage 30m` controls
+  unreviewed item expiry (default 60 minutes); the dashboard exposes the same setting.
+- Include known partial deliveries in scoped recaps and recent editorial context.
+  Compare incident, affected service and named subject across retellings and mutes.
+- Bound provider attempts, shorten prompts and use adaptive batch sizes and
+  staggered cooldowns after failures.
+- Support both magnifier reactions, return source links when the editor has
+  nothing supported to add, and allow a new request after an unstarted job is canceled.
+- Detect extensionless Media RSS video hints and trace video outcomes with `/videos`.
+
 ## 1.1.5 — Tempo
 
 - Enforce one persistent rolling-hour cap across normal and instant news.

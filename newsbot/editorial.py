@@ -14,6 +14,9 @@ RECENT_POSTS = 15
 RELATED_POSTS = 4
 SAMPLE_TITLE = 130
 SAMPLE_TEXT = 150
+# A mixed Signal result proves visibility to at least one recipient. Unknown
+# outcomes remain duplicate guards, never evidence for a recap.
+RECEIVED = "(status='sent' OR (status='uncertain' AND sent_at>0 AND signal_timestamp!=''))"
 STOP = set("""a an and are as at be been being by for from has have in is it its of on or over said say says
 that the their them they this to was were which who will with via after about new latest report reports
 reportedly according data customer customers more now today again""".split())
@@ -177,9 +180,9 @@ def recent_stories(store, config, now=None, *, delivery=False):
     # Timestamp/status indexes bound this retrieval. Prod history from 1.0.2 can
     # be used immediately, without rewriting either the DB or older messages.
     columns = ("id,published,substr(title,1,500) AS title,substr(description,1,700) AS description,"
-               "substr(summary,1,480) AS summary,status")
+               "substr(summary,1,480) AS summary,status,sent_at,signal_timestamp")
     sent = store.db.execute(f"""SELECT {columns} FROM items
-                           WHERE status='sent' AND sent_at>? AND {scope} ORDER BY sent_at DESC,id DESC LIMIT ?""",
+                           WHERE {RECEIVED} AND sent_at>? AND {scope} ORDER BY sent_at DESC,id DESC LIMIT ?""",
                             (cutoff, *params, STORY_CAP))
     stories = []
     term_cache = {}
@@ -200,7 +203,8 @@ def recent_stories(store, config, now=None, *, delivery=False):
         ("outbox", "sending", "uncertain") + (("preview",) if config["mode"] == "preview" else ()))
     for status in statuses:
         add(store.db.execute(f"""SELECT {columns} FROM items
-            WHERE status=? AND discovered>? AND summary!='' AND {scope} ORDER BY discovered DESC LIMIT 180""",
+            WHERE status=? AND NOT {RECEIVED} AND discovered>? AND summary!='' AND {scope}
+            ORDER BY discovered DESC LIMIT 180""",
             (status, cutoff, *params)))
     return stories
 
@@ -215,6 +219,8 @@ def story_ranks(item, stories, summary=""):
     title = headline | terms(summary)
     body = description_terms(item)
     extra = body - title
+    quantities = {w for w in title if len(w) >= 5 and w.isascii() and w.isdigit()}
+    actions = title & EVENT_ACTIONS
     event = anchored_event(item["title"])
     matches = []
     for row, old_title, old_summary in stories:
@@ -226,10 +232,13 @@ def story_ranks(item, stories, summary=""):
         context_hits = len(extra & union)
         if len(hits) < 2 and context_hits < 4:
             continue
-        rank = (len(hits) * 3 + len(headline & old_title) * 4 + min(15, context_hits)
-                + len(title & (old_title | old_summary) & EVENT_ACTIONS) * 3
-                + sum(3 for hit in hits if hit.isascii() and hit.isdigit() and len(hit) >= 5))
-        if (event and len(headline & old_title) >= 2
+        overlap = len(headline & old_title)
+        rank = len(hits) * 3 + overlap * 4 + min(15, context_hits)
+        if actions:
+            rank += 3 * len((actions & old_title) | (actions & old_summary))
+        if quantities:
+            rank += 3 * len(quantities & hits)
+        if (event and overlap >= 2
                 and anchored_echo(event, anchored_event(row["title"]), item, row, headline | body, old_title | old_body)):
             rank += 1000  # A matching event should survive crowded retrieval.
         matches.append((rank, row["id"], row, old_title, old_summary))
@@ -303,7 +312,9 @@ def story_sample(row):
     sample = {"id": row["id"], "title": title}
     if terms(text) - terms(title):
         sample["text"] = text
-    if row["status"] != "sent":
+    if row["status"] == "uncertain" and row.get("signal_timestamp"):
+        sample["status"] = "partial"
+    elif row["status"] != "sent":
         sample["status"] = "uncertain" if row["status"] == "uncertain" else "pending"
     return sample
 
@@ -323,7 +334,14 @@ def recorded_context(item):
 
 
 def latest_posts(stories):
-    return [story for story in stories if story[0]["status"] == "sent"][:RECENT_POSTS]
+    latest = []
+    for story in stories:
+        row = story[0]
+        if row["status"] == "sent" or (row["status"] == "uncertain" and row.get("signal_timestamp") and row.get("sent_at")):
+            latest.append(story)
+            if len(latest) == RECENT_POSTS:
+                break
+    return latest
 
 
 def matches_story(item, summary, stories, newest, *, before_ai=False):
@@ -494,6 +512,68 @@ def anchored_echo(event, prior, item, row, words, old_words):
     return not feed_reports_change(item, row, words, old_words, rounded_hours=rounded)
 
 
+OUTAGE = {"outage", "offline", "disruption", "downtime", "unavailable", "down"}
+BREACH_WORDS = {"breach", "hack", "hacked", "intrusion", "cyberattack"}
+GENERIC_NAMES = CONTEXT_WORDS | COUNTRIES | ALERT_GENERIC | OUTAGE | BREACH_WORDS | set("""
+breaking latest update widespread disruption outage cyber breach attack financial group bank company
+corp corporation airlines airline data leak music store app users internet security services down
+hack hackers incident large massive millions thousands customers digital technology networks cloud
+passenger passengers leaked exposed warning international worldwide affected reports hitting hits hit
+affecting affects across after suffers suffer sees during ransomware air personal account accounts
+client clients savings retirement sector industry faces locks leaves warns
+""".split())
+
+
+@lru_cache(maxsize=512)
+def incident_profile(title, summary):
+    """Anchor short retellings to a named subject, incident class and affected service/sector."""
+    words = terms(title) | terms(summary)
+    breach = (words & BREACH_WORDS or "ransomware" in words or
+              "cyber" in words and words & {"incident", "attack"} or "leak" in words and
+              re.search(r"\b(data|records|personal|passengers|customers)\b", title + " " + summary, re.I))
+    kind = "breach" if breach else "outage" if words & OUTAGE else None
+    if not kind:
+        return None
+    names = {w.casefold() for w in re.findall(r"\b[A-Z][\w-]{2,}\b", title)
+             if w.casefold() in words and w.casefold() not in GENERIC_NAMES}
+    if not names:
+        return None
+    subject = {w.removesuffix("s") for w in words if (len(w) >= 4 or w.isdigit())
+               and w not in names and w not in CONTEXT_WORDS} - {
+        "company", "group", "financial", "corp", "major", "service", "user", "system", "outage",
+        "worldwide", "widespread", "disruption", "global", "reported", "confirm", "cyber", "attack",
+        "breach", "cyberattack", "incident", "hacker", "leak", "hack", "personal", "acros", "impact",
+        "affecting", "affected", "offline", "without", "million", "thousand", "account", "people",
+        "down", "suffer", "during", "globally", "hitting", "affect", "leave", "ransomware", "downtime",
+    }
+    return kind, names, words, subject
+
+
+def incident_echo(current, prior, body, old_body):
+    if not current or not prior or current[0] != prior[0] or not current[1] & prior[1]:
+        return False
+    words, old = current[2], prior[2]
+    # Common business suffixes alone do not identify a company. Different
+    # service names, legal action, changed figures or a recovery can be news.
+    a, b = words | body, old | old_body
+    if (a ^ b) & (NEW_STAGE | EVENT_STAGES | {"cause", "expands", "expanded", "extends", "extended",
+            "revised", "fixed", "resolved", "resumes", "lifted", "never", "independent"}):
+        return False
+    for durations in (True, False):
+        numbers = {v for v in numeric_terms(a) if v.startswith("span") == durations}
+        previous = {v for v in numeric_terms(b) if v.startswith("span") == durations}
+        if numbers and previous and numbers != previous:
+            return False
+    if a & COUNTRIES and b & COUNTRIES and a & COUNTRIES != b & COUNTRIES:
+        return False
+    if current[3] & prior[3]:
+        return True
+    # Broad service-wide outages may have no product list in one account.
+    broad = ALERT_WIDE | {"widespread", "nationwide", "globally"}
+    return bool(current[0] == "outage" and words & broad and old & broad
+                and (not current[3] or not prior[3] or words & old & {"service", "services"}))
+
+
 def local_duplicate(item, summary, candidates, *, before_ai=False):
     """Block exact/very close rewrites; leave ambiguous follow-ups to the editor."""
     if not candidates:
@@ -505,6 +585,7 @@ def local_duplicate(item, summary, candidates, *, before_ai=False):
     appointment_key = appointment(summary) or appointment(item["title"])
     incident, details = payment_incident(item, summary)
     new_event = event_profile(item["title"], summary)
+    current = incident_profile(item["title"], summary)
     anchor = anchored_event(item["title"])
     description = (item.get("description") or "").strip() if before_ai else ""
     for row, old_title, old_text in candidates:
@@ -514,6 +595,11 @@ def local_duplicate(item, summary, candidates, *, before_ai=False):
                 and description == row.get("description")):
             return row
         old_body = description_terms(row)
+        if (current and item.get("published") and row.get("published")
+                and abs(item["published"] - row["published"]) <= 12 * 3600
+                and abs(item["published"] - (row.get("sent_at") or row["published"])) <= 12 * 3600
+                and incident_echo(current, incident_profile(row["title"], row["summary"]), body, old_body)):
+            return row
         # Publishers can retitle the same wire copy. Use distinctive, matching
         # feed details and require common headline evidence too.
         if (body == old_body and len(body - CONTEXT_WORDS) >= 8 and len(title & old_title & body) >= 3
@@ -563,13 +649,13 @@ def local_duplicate(item, summary, candidates, *, before_ai=False):
 
 EVENT_FAMILIES = (
     {"conviction", "convicted", "guilty"},
-    {"breach", "hack", "hacked", "intrusion", "cyberattack"},
+    BREACH_WORDS,
     {"acquires", "acquired", "acquisition"},
     {"premieres", "premiered", "debut", "debuts"},
     {"postponement", "postponed", "postpones"},
 )
 NEW_STAGE = (EVENT_STAGES - {"no", "not"}) | {
-    "appeal", "appeals", "appealed", "sentence", "sentenced", "sentencing", "fine", "fined",
+    "lawsuit", "appeal", "appeals", "appealed", "sentence", "sentenced", "sentencing", "fine", "fined",
     "acquitted", "investigation", "arrest", "arrested", "indicted", "corrected", "unrelated",
     "may", "might", "could", "expected", "plans", "allegedly",
 }

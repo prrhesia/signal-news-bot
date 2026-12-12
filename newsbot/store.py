@@ -87,6 +87,8 @@ class Store:
                 self.db.execute(f"ALTER TABLE items ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         if "expanded" not in columns:
             self.db.execute("ALTER TABLE items ADD COLUMN expanded INTEGER NOT NULL DEFAULT 0")
+        if "requeued_at" not in columns:
+            self.db.execute("ALTER TABLE items ADD COLUMN requeued_at REAL")
         feed_columns = {r[1] for r in self.db.execute("PRAGMA table_info(feeds)")}
         for name in ("removed", "revision", "instant"):
             if name not in feed_columns:
@@ -121,6 +123,7 @@ class Store:
         if recover:
             with self.db:
                 self.db.execute("UPDATE post_slots SET pending=0 WHERE pending=1")
+                self.db.execute("UPDATE items SET expanded=0 WHERE expanded=2")
                 self.db.execute("UPDATE items SET status='uncertain', reason='Restart interrupted send; check group before retrying' WHERE status='sending'")
             self.execute("UPDATE withdrawals SET state='unconfirmed' WHERE state='sending'")
             self.execute("UPDATE withdrawals SET state='skipped' WHERE state='queued'")
@@ -175,25 +178,38 @@ class Store:
     def requeue_direct(self, route, feed_id=None):
         condition = " AND feed_id=?" if feed_id is not None else ""
         params = (route, feed_id) if feed_id is not None else (route,)
-        self.execute("""UPDATE items SET status='queued',route='',summary='',rules='',reason='Awaiting editorial review'
-                      WHERE status='outbox' AND route=?""" + condition, params)
+        self.execute("""UPDATE items SET status='queued',route='',summary='',rules='',reason='Awaiting editorial review',
+                      requeued_at=? WHERE status='outbox' AND route=?""" + condition, (time.time(), *params))
 
-    def post_slots_last_hour(self, config, account="", now=None):
+    def expire_queue(self, config, now):
+        self.execute("""UPDATE items SET status='expired',reason='AI queue time limit reached'
+                      WHERE status='queued' AND COALESCE(requeued_at,discovered)<=?""",
+                     (now - 60 * config["queue_minutes"],))
+
+    def post_window(self, config, account="", now=None):
         if not config["group_id"]:
-            return 0
+            return 0, 0
         now = time.time() if now is None else now
         scope, params = sql_scope(config)
         # Keep known legacy sends in the window during upgrade. New attempts
         # are counted independently of article status, including after requeue.
-        return self.one(f"""SELECT
-            (SELECT COUNT(*) FROM post_slots WHERE group_id=? AND selector=? AND (at>? OR pending=1)
-                AND (?='' OR account='' OR account=?)) +
-            (SELECT COUNT(*) FROM items
+        rows = self.rows(f"""SELECT at,pending FROM post_slots WHERE group_id=? AND selector=? AND (at>? OR pending=1)
+                AND (?='' OR account='' OR account=?)
+            UNION ALL SELECT sent_at,0 FROM items
             WHERE status IN ('sent','uncertain') AND (status='sent' OR signal_timestamp!='')
             AND sent_at>? AND sent_at<=? AND {scope}
             AND (?='' OR sent_account='' OR sent_account=?)
-            AND NOT EXISTS (SELECT 1 FROM post_slots WHERE item_id=items.id)) AS n""",
-                        (*params, now - 3600, account, account, now - 3600, now, *params, account, account))["n"]
+            AND NOT EXISTS (SELECT 1 FROM post_slots WHERE item_id=items.id)
+            ORDER BY pending,at""", (*params, now - 3600, account, account, now - 3600, now, *params, account, account))
+        # Emergency or a lowered limit may require multiple slots to expire.
+        index = len(rows) - config["max_posts_per_hour"]
+        if index < 0:
+            return len(rows), 0
+        slot = rows[index]
+        return len(rows), None if slot["pending"] else slot["at"] + 3600 - now
+
+    def post_slots_last_hour(self, config, account="", now=None):
+        return self.post_window(config, account, now)[0]
 
     def reserve_post_slot(self, item, config, account, media_result, now):
         with self.db:
@@ -290,7 +306,9 @@ class Store:
     def update_item(self, item_id, expected_status=None, **values):
         allowed = {"status", "summary", "reason", "score", "model", "rules", "quota", "sent_at",
                     "signal_timestamp", "provider", "actual_model", "decision", "rendered", "sent_account",
-                    "route", "media_result"}
+                    "route", "media_result", "requeued_at"}
+        if values.get("status") == "queued":
+            values["requeued_at"] = time.time()
         if not values or not set(values) <= allowed:
             raise ValueError("Invalid item fields")
         condition = " AND status=?" if expected_status else ""

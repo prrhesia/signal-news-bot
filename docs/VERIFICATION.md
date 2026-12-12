@@ -1,5 +1,59 @@
 # Release verification
 
+## 1.1.6 Swift — 2026-12-12
+
+### Swift vs. Tempo
+
+Same isolated CPython 3.13.17, dependency pins, host, temporary storage and
+drivers, against the checksum-verified 1.1.5 installer and final Swift code.
+Medians of three alternating pairs. All publisher, inference and Signal
+interactions below are simulated.
+
+| Workload | Tempo | Swift | Change |
+| --- | ---: | ---: | ---: |
+| Ingest to one mock send, idle workers | 7.015 s | 0.513 s | 92.7% less wait |
+| Local editorial pass, 60 items | 1.004 s | 0.813 s | 19.0% less time |
+| Editorial process CPU (user + system) | 1.99 s | 1.79 s | 10.1% less |
+| Editorial process peak RSS | 57.3 MiB | 58.7 MiB | 2.5% more |
+| Mean model input per editorial request | 12,226 B | 11,529 B | 5.7% smaller |
+| Mock editorial requests | 2 | 2 | Same |
+| Synthetic 200-feed scan | 9.89 s | 9.55 s | 3.4% less time, within variation |
+
+- `tests/benchmark_latency.py` injects one item 1, 5 and 9 seconds after
+  workers start. Tempo: 11.018, 7.015, 3.013 s; Swift: 0.508, 0.518, 0.513 s.
+  This isolates pickup, not publisher intervals, network, AI service, media
+  transfer or group receipt times.
+- `tests/benchmark_editorial.py`: 0.891–1.029 s vs 0.813–0.877 s;
+  SQLite 10,891,264 bytes on both. Prompt bytes are not billed tokens.
+  `tests/benchmark_feeds.py`: 8.58–9.91 vs 9.48–9.58 s; both recorded
+  4,000 baseline and 200 queued, zero failures and median 1,441,792 SQLite
+  bytes. Feed process CPU 7.85 → 7.48 s, peak RSS 52.5 → 52.6 MiB.
+  An earlier paired run had the opposite scan ordering. No reliable scan gain.
+- With five mock aliases that immediately time out, one review pass used
+  five attempts on Tempo and two on Swift (60% fewer). With one occupied
+  slot at a limit of one, the live review count fell from one to zero.
+  Neither is a prediction of daily usage.
+- Using `tests/test_swift.py`'s four incident pairs in both orders with
+  `matches_story(..., before_ai=True)`, local rewrite blocks went from
+  0/8 to 8/8; follow-ups incorrectly blocked went from 1/8 to 0/8.
+  These are targeted regressions, not a general accuracy estimate.
+
+### Release checks
+
+- 194 tests passed from source on CPython 3.11.17, 3.13.17 and 3.14.10.
+  Includes scoped partial recaps, rolling slot timing, paused-time and
+  in-flight expiry, manual retries, mute controls, rate limits, web
+  cancellation, MP4 diagnostics and worker wakeups.
+- Populated all 17 tables using the shipped Tempo code. Opening a closed
+  copy with recovery preserved old columns, configuration, synthetic account
+  marker, +4 learned adjustment and edit IDs with expected interrupted-send,
+  pending-slot and withdrawal transitions. Checked legacy slots after
+  dismissal, independent queue age and SQLite integrity.
+- Ruff, individual Bash syntax, ShellCheck and environment compatibility
+  passed. The Python 3.13 runtime dependency audit found no known
+  vulnerabilities. No real feeds, production data, provider, VPS or Signal
+  acceptance are represented by these results.
+
 ## 1.1.5 Tempo — 2026-12-06
 
 - 182 tests passed from source and the extracted installer on CPython

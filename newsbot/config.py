@@ -42,6 +42,7 @@ DEFAULTS = {
     "batch_size": 6,
     "poll_seconds": 180,
     "max_age_hours": 6,
+    "queue_minutes": 60,
     "max_posts_per_hour": 30,
     "models": [
         {"name": "groq-20b", "provider": "groq", "model": "openai/gpt-oss-20b", "key": "", "enabled": True, "daily_requests": 900, "json_mode": True},
@@ -144,7 +145,7 @@ class Config:
                 raise ValueError(f"{key} must be a boolean.")
         for key, low, high in (("retention_articles_days", 1, 365), ("retention_history_days", 1, 3650),
                                ("backup_retention_days", 1, 3650), ("backup_keep", 1, 100),
-                                ("poll_seconds", 60, 86400), ("feedback_weight", 1, 10),
+                                ("poll_seconds", 60, 86400), ("feedback_weight", 1, 10), ("queue_minutes", 1, 1440),
                                  ("image_min_score", 0, 100), ("video_min_score", 0, 100)):
             if key in values and (type(values[key]) is not int or not low <= values[key] <= high):
                 raise ValueError(f"{key} must be {low}..{high}.")

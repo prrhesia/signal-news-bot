@@ -29,16 +29,16 @@ source, not GitHub's automatic **Source code** archive. **On your computer**, ru
 this from the download folder and replace the destination with your VPS address:
 
 ```bash
-scp signal-news-bot-1.1.5.tar.gz signal-news-bot-1.1.5.tar.gz.sha256 root@YOUR_VPS_IP:~/
+scp signal-news-bot-1.1.6.tar.gz signal-news-bot-1.1.6.tar.gz.sha256 root@YOUR_VPS_IP:~/
 ```
 
 **On the VPS, as root:**
 
 ```bash
-sha256sum -c signal-news-bot-1.1.5.tar.gz.sha256 &&
-  mkdir newsbot-install-1.1.5 &&
-  tar -xzf signal-news-bot-1.1.5.tar.gz -C newsbot-install-1.1.5 &&
-  cd newsbot-install-1.1.5/signal-news-bot &&
+sha256sum -c signal-news-bot-1.1.6.tar.gz.sha256 &&
+  mkdir newsbot-install-1.1.6 &&
+  tar -xzf signal-news-bot-1.1.6.tar.gz -C newsbot-install-1.1.6 &&
+  cd newsbot-install-1.1.6/signal-news-bot &&
   bash install.sh
 ```
 

@@ -5,7 +5,7 @@ import re
 import time
 
 from .ai import PoolUnavailable, split_story_text, unique_emoji
-from .editorial import LOOKBACK, in_group, local_duplicate, metadata, related, sql_scope, terms
+from .editorial import LOOKBACK, RECEIVED, in_group, local_duplicate, metadata, related, sql_scope, terms
 from .expansion import feed_details, plain_details, web_details
 from .feeds import signalled_feed_url
 from .formatting import EXPAND_EMOJI, SIGNAL_INLINE_BYTES, Message, notice, reaction_emoji, toggle
@@ -63,12 +63,12 @@ async def recap_command(engine, arg, scope):
     now = time.time()
     group, params = sql_scope(engine.config.data)
     start = now - hours * 3600
-    condition = f"status='sent' AND sent_at>=? AND sent_at<=? AND summary!='' AND {group} AND {visible_post()}"
-    posts = engine.store.rows(f"""SELECT id,title,summary,sent_at FROM items
+    condition = f"{RECEIVED} AND sent_at>=? AND sent_at<=? AND summary!='' AND {group} AND {visible_post()}"
+    posts = engine.store.rows(f"""SELECT id,title,summary,sent_at,published,status FROM items
             WHERE {condition} ORDER BY sent_at DESC,id DESC LIMIT 41""", (start, now, *params))
     m = Message().line(f"🗞️ News recap · last {hours}h", "BOLD")
     if not posts:
-        return m.line("No confirmed posts for this group remain in local history for that period.").build()
+        return m.line("No retained posts with a delivery receipt for this group in that period.").build()
     subset, remaining = [], 14_000
     for row in posts[:40]:
         remaining -= len(row["summary"].encode())
@@ -96,8 +96,8 @@ async def recap_command(engine, arg, scope):
         if subset:
             placeholders = ",".join("?" for _ in subset)
             still_visible = engine.store.one(f"""SELECT COUNT(*) AS n FROM items
-                                                 WHERE id IN ({placeholders}) AND {visible_post()}""",
-                                             tuple(r["id"] for r in subset))["n"]
+                                                 WHERE id IN ({placeholders}) AND {condition}""",
+                                             (*[r["id"] for r in subset], start, now, *params))["n"]
             if still_visible != len(subset):
                 return notice("⚠️ A post was withdrawn while preparing this recap; request it again.")
         if bullets:
@@ -109,6 +109,8 @@ async def recap_command(engine, arg, scope):
         bullets = local_recap(subset)
     used = 0
     limited = len(posts) > len(subset) or (fallback and len(subset) > 8)
+    if any(r["status"] == "uncertain" for r in subset):
+        m.line("Includes posts received by only part of the group.", "ITALIC")
     budget = SIGNAL_INLINE_BYTES - len(m.build().encode()) - 115
     m.line()
     for bullet in bullets[:8]:
@@ -235,9 +237,10 @@ async def send_expansion(engine, row, scope, trigger):
     if search and engine.expansions.full():
         expansion_event(store, f"{trigger} could not queue: the web details queue is full.", throttle=True)
         return False
-    # The command and reaction share a persistent reservation, including after a timeout.
-    if not store.execute(f"""UPDATE items SET expanded=1 WHERE id=? AND expanded=0 AND {visible_post()}""",
-                         (row["id"],)).rowcount:
+    # 2 = queued locally, 1 = search/reply committed. Only unstarted work
+    # may be requested again after a cancellation or worker restart.
+    if not store.execute(f"""UPDATE items SET expanded=? WHERE id=? AND expanded=0 AND {visible_post()}""",
+                         (2 if search else 1, row["id"])).rowcount:
         expansion_event(store, f"{trigger} ignored: a details reply was already requested.", throttle=True)
         return False
     if search:
@@ -258,7 +261,7 @@ async def send_expansion(engine, row, scope, trigger):
 
 async def process_expansion(engine, item_id, scope, author):
     store = engine.store
-    row = store.one("SELECT * FROM items WHERE id=? AND status IN ('sent','uncertain') AND expanded=1", (item_id,))
+    row = store.one("SELECT * FROM items WHERE id=? AND status IN ('sent','uncertain') AND expanded=2", (item_id,))
     key = engine.config.data["tavily_key"]
 
     def blocked():
@@ -272,7 +275,9 @@ async def process_expansion(engine, item_id, scope, author):
 
     if blocker := blocked():
         record(f"Queued web details canceled: {blocker}.")
+        store.execute("UPDATE items SET expanded=0 WHERE id=? AND expanded=2", (item_id,))
         return
+    store.execute("UPDATE items SET expanded=1 WHERE id=? AND expanded=2", (item_id,))
     reply = await web_details(engine.search, engine.pool, row["title"], key, lambda: not blocked(),
                               store.reserve_search, record, summary=row["summary"])
     async with engine.signal_changes:

@@ -141,7 +141,7 @@ async def web_details(search, pool, title, key, still_allowed, reserve, record, 
     unavailable = "Web details are unavailable for this post."
     no_details = "No additional details could be supported by the available sources."
     headline = plain_details(title, 220)
-    if len(terms(headline)) < 3:
+    if len(terms(headline)) < 2:
         record("No search: saved headline has too little searchable text.")
         return message.line(unavailable).build()
     if not still_allowed():
@@ -177,12 +177,12 @@ async def web_details(search, pool, title, key, still_allowed, reserve, record, 
     try:
         reply, ids = await pool.expand(
             headline, evidence, lambda value: detail_result(value, headline, sources, summary=summary))
-    except (ModelOutputError, PoolUnavailable):
+    except (ModelOutputError, PoolUnavailable, TimeoutError, aiohttp.ClientError):
         record("Web details model failed or returned unusable citations; returning links only. See model events.")
         return search_links(message, sources)
     if not reply:
         record("Web details model found no additional supported details.")
-        return message.line(no_details).build()
+        return search_links(message, sources)
     record("Web details passed citation checks.")
     message.line(reply)
     for i in ids:

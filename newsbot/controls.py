@@ -1,8 +1,10 @@
 """Group help and local operational controls; no credential display."""
 
+import math
 import time
 
 from .formatting import SIGNAL_INLINE_BYTES, Message, duration_label, notice
+from .editorial import RECEIVED, sql_scope, metadata
 from .publishing import model_label
 from .quotas import FIXED_RESET, provider_reset_line, snapshot_stale
 from .version import RELEASES, VERSION
@@ -13,6 +15,7 @@ HELP_SECTIONS = [
         ("/status", "Bot health and current settings"),
         ("/version", "Version, nickname and release highlights"),
         ("/queue", "Stories waiting and what’s holding them up"),
+        ("/queueage 30m", "Expire unreviewed news after 1m–24h in the AI queue"),
         ("/last", "Time and model of the last post"),
         ("/errors", "Recent bot or provider problems"),
         ("/summary [hours]", "Recap sent news. /summary = 24 hours; /summary 12 = 12 hours (1–168).")]),
@@ -34,12 +37,12 @@ HELP_SECTIONS = [
         ("/feedback on|off", "👍 more like this · 👎 fewer; votes close 45 minutes after posting"),
         ("/feedback weight 3", "Points per vote (1–10); total adjustment capped at ±10"),
         ("/why", "Reply to a bot news post for its original score, reason, model and votes"),
-        ("/expand", "React 🔎 or quote a recent bot post for feed details, or optional cited web details"),
+        ("/expand", "React 🔍/🔎 or quote a recent bot post for feed details, or optional cited web details"),
         ("/storymute on|off", "❌ mutes a specific story for 24 hours; use /storymute list to manage")]),
     ("🤖 AI & usage", [
         ("/model <alias|auto>", "Choose a preferred model; /model also shows what wrote the last post"),
         ("/models", "Aliases and availability; /models 2 for the next page"),
-        ("/fallback on|off", "Free-provider fallback; auto tries eligible models"),
+        ("/fallback on|off", "Free-provider fallback; at most two attempts per review"),
         ("/usage [details ALIAS]", "Usage bars in one reply; details for one alias or all in the dashboard"),
         ("/catalog", "Sample of current OpenRouter free IDs; full list in the dashboard")]),
     ("🧾 Post footer", [
@@ -239,6 +242,19 @@ def retention_message(engine):
             .line("90-day fingerprints prevent repeated imports. Freed pages are reused; disk compaction is an admin operation.", "ITALIC").build())
 
 
+def video_report(engine):
+    scope, params = sql_scope(engine.config.data)
+    rows = engine.store.rows(f"""SELECT media_result FROM items WHERE status IN ('sent','uncertain')
+        AND {scope} ORDER BY COALESCE(NULLIF(sent_at,0),discovered) DESC,id DESC LIMIT 100""", params)
+    media = [metadata(r, "media_result") for r in rows]
+    def count(field):
+        return sum(bool(item.get("video_" + field)) for item in media)
+    return (f"Latest {len(rows)} sent/uncertain posts · video candidates: {count('found')}\n"
+            f"Not attempted: {count('found') - count('attempted')} · Attempted: {count('attempted')} · Rejected: {count('rejected')}\n"
+            f"Submitted: {count('submitted')} · Confirmed: {count('attached')}\n"
+            "Confirmed means Signal accepted the attachment, not playback.")
+
+
 def operational_command(engine, name, arg, source):
     c, store = engine.config.data, engine.store
     if name == "/version":
@@ -269,15 +285,32 @@ def operational_command(engine, name, arg, source):
                 return notice("⚠️ Use /limit 1..300")
             engine.config.update(max_posts_per_hour=int(arg))
         return notice(f"🚦 Maximum {c['max_posts_per_hour']} posts per rolling hour", "Use /limit 1–300, e.g. /limit 20.")
+    if name == "/queueage":
+        if arg:
+            try:
+                engine.config.update(queue_minutes=duration(arg, {"m": 1, "h": 60}, 1, 1440))
+            except ValueError:
+                return notice("⚠️ Use /queueage 1m–24h")
+        return notice(f"⏱ AI queue expiry: {c['queue_minutes']}m",
+                      "Only unreviewed items expire. Includes paused time. Example: /queueage 30m")
     if name == "/queue":
         m = Message().line("📥 Article queue", "BOLD")
         for r in store.rows("SELECT status,COUNT(*) AS n FROM items WHERE status IN ('queued','outbox','sending','uncertain','preview') GROUP BY status"):
             m.line(f"• {r['status']}: {r['n']}")
         m.line("• Mode: " + c["mode"])
-        sent = engine.hour_count()
+        oldest = store.one("SELECT MIN(COALESCE(requeued_at,discovered)) AS at FROM items WHERE status='queued'")["at"]
+        if oldest is not None:
+            m.line(f"• Oldest waiting: {duration_label(time.time()-oldest)} · expiry {c['queue_minutes']}m")
+        sent, wait = engine.hour_window()
         m.line(f"• Post slots used in the last hour: {sent} / {c['max_posts_per_hour']}")
         if sent >= c["max_posts_per_hour"]:
             m.line("⏳ Hourly posting limit reached" + (" · emergency bypass is on" if c["emergency"] else ""))
+            m.line("Next slot pending Signal receipt" if wait is None else
+                   f"Next slot in {duration_label(math.ceil(wait))} · rolling 60m")
+        else:
+            m.line("Next slot available now")
+            if c["mode"] == "live" and engine.ready_count() >= c["max_posts_per_hour"] - sent:
+                m.line("AI review waiting: ready posts cover the remaining slots")
         if c["paused"]:
             m.line("⏸️ Processing paused")
         if not c["focus"].strip():
@@ -288,10 +321,12 @@ def operational_command(engine, name, arg, source):
             m.line("⚠️ " + engine.pool_error)
         return m.line("Uncertain delivery requires manual review; it is never retried blindly.", "ITALIC").build()
     if name == "/last":
-        row = store.one("SELECT sent_at,model,actual_model,provider,decision,route FROM items WHERE status='sent' ORDER BY sent_at DESC,id DESC LIMIT 1")
+        scope, params = sql_scope(c)
+        row = store.one(f"""SELECT sent_at,model,actual_model,provider,decision,route,status FROM items
+            WHERE {RECEIVED} AND {scope} ORDER BY sent_at DESC,id DESC LIMIT 1""", params) if c["group_id"] else None
         if not row:
             return notice("📰 No sent post remains in local history", "Retention removes local history, not Signal messages.")
-        return (Message().line("📰 Last successful post", "BOLD")
+        return (Message().line("📰 Last successful post" if row["status"] == "sent" else "📰 Last post · partial receipt", "BOLD")
                 .line(time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(row["sent_at"])))
                 .line(model_label(row, exact=True), "MONOSPACE").build())
     if name == "/errors":

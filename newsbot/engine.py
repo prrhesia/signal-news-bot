@@ -6,9 +6,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .ai import PoolUnavailable, publisher_boilerplate
-from .controls import operational_command
+from .controls import operational_command, video_report
 from .editorial import (
-    RELATED_POSTS, best_stories, editor_stories, in_group, latest_posts, local_duplicate, matches_story,
+    RECEIVED, RELATED_POSTS, best_stories, editor_stories, in_group, latest_posts, local_duplicate, matches_story,
     recent_stories, sql_scope, story_frequencies, story_ranks, story_sample, terms,
 )
 from .feeds import fetch_image, item_images, item_videos
@@ -27,6 +27,8 @@ class Engine:
     def __init__(self, store, config, pool, signal, feeds=None, search=None):
         self.store, self.config, self.pool, self.signal = store, config, pool, signal
         self.feeds = feeds
+        self.review_ready = getattr(feeds, "review_ready", asyncio.Event())
+        self.delivery_ready = getattr(feeds, "delivery_ready", asyncio.Event())
         self.search = search
         self.expansions = asyncio.Queue(maxsize=4)
         self.last_command = {}
@@ -74,9 +76,11 @@ class Engine:
                                           ("min", "image_min_score"), 0, 100,
                                           "Original AI score needed: {value}/100 · /images on|off · /images min 75")
         if name == "/videos":
+            hint = "Original AI score: {value}/100 (instant has no score) · /videos on|off · /videos min 75"
+            if not arg:
+                hint += "\n" + video_report(self)
             return numeric_toggle_setting(self, arg, "include_videos", name, "🎬 Feed videos",
-                                          ("min", "video_min_score"), 0, 100,
-                                          "Original AI score: {value}/100 (instant has no score) · /videos on|off · /videos min 75")
+                                          ("min", "video_min_score"), 0, 100, hint)
         if name == "/feedback":
             return numeric_toggle_setting(self, arg, "topic_feedback", name, "🗳️ Topic feedback",
                                           ("weight", "feedback_weight"), 1, 10,
@@ -138,7 +142,7 @@ class Engine:
                 self.config.update(preferred_model=arg)
             group, params = sql_scope(c)
             last = self.store.one(f"""SELECT model,provider,actual_model,decision,route FROM items
-                    WHERE status='sent' AND {group} ORDER BY sent_at DESC LIMIT 1""", params) if c["group_id"] else None
+                    WHERE {RECEIVED} AND {group} ORDER BY sent_at DESC LIMIT 1""", params) if c["group_id"] else None
             return (Message().line("✅ Model saved" if arg else "🤖 Model selection", "BOLD")
                     .add("• Preferred: ").line(c["preferred_model"], "MONOSPACE")
                     .line("• Last post: " + (model_label(last, exact=True) if last else "Not recorded for this group"))
@@ -202,17 +206,30 @@ class Engine:
         c = self.config.data
         if c["paused"] or self.maintenance:
             return
-        cutoff = time.time() - c["max_age_hours"] * 3600
+        now = time.time()
+        cutoff = now - c["max_age_hours"] * 3600
         self.store.execute("UPDATE items SET status='expired' WHERE status IN ('queued','outbox','preview') AND published<?", (cutoff,))
         rules = self.config.rules_key()
         mode = c["mode"]
-        self.store.execute("UPDATE items SET status='queued' WHERE status='outbox' AND route='' AND rules!=?", (rules,))
+        self.store.execute("UPDATE items SET status='queued',requeued_at=? WHERE status='outbox' AND route='' AND rules!=?",
+                           (now, rules))
+        self.store.expire_queue(c, now)
         if not c["focus"].strip():
             return
+        # Do not spend the day's inference budget building a stale live outbox.
+        if mode == "live":
+            available = c["max_posts_per_hour"] - self.hour_count()
+            if available <= 0:
+                return
+            if self.ready_count() >= available:
+                return
         items = self.store.rows("""SELECT i.*,f.title AS feed_title FROM items i JOIN feeds f ON f.id=i.feed_id
             WHERE i.status='queued' AND f.removed=0 AND f.enabled=1 ORDER BY i.discovered DESC,i.id DESC LIMIT ?""",
-                                (c["batch_size"],))
+                                (min(c["batch_size"], getattr(self.pool, "batch_limit", None) or c["batch_size"]),))
         if not items:
+            self.pool_error = ""
+            return
+        if self.pool_error and not next(self.pool.ready_candidates(), None):
             return
         stories = recent_stories(self.store, c)
         newest = latest_posts(stories)
@@ -255,11 +272,12 @@ class Engine:
         if provenance.get("alias", model) != model:
             provenance = {}
         definition = next((m for m in c["models"] if m["name"] == model), {})
-        provider = provenance.get("provider", definition.get("provider", "")) if provenance.get("alias", model) == model else definition.get("provider", "")
+        provider = provenance.get("provider", definition.get("provider", ""))
         actual = provenance.get("actual_model", definition.get("model", ""))
         preferences = topic_preferences(self.store, c, time.time())
         original = {item["id"]: item for item in items}
         scope = self.scope
+        self.store.expire_queue(c, time.time())
         for d in decisions:
             item = original[d["id"]]
             shift = preference_delta(item, preferences, c["feedback_weight"])
@@ -286,6 +304,8 @@ class Engine:
                                                                  "editor_context": {"recent": recent_ids, "related": [
                                                                      sample["id"] for sample in item["related_posts"]]}}))
             if saved and post and scope == self.scope:
+                if status == "outbox":
+                    self.delivery_ready.set()
                 stories.append(({"id": item["id"], "title": item["title"], "description": item["description"],
                                   "published": item["published"],
                                   "summary": summary, "status": status},
@@ -308,9 +328,16 @@ class Engine:
         return route == "instant" and bool(self.store.one(
             "SELECT 1 FROM feeds WHERE id=? AND instant=1 AND enabled=1 AND removed=0", (item["feed_id"],)))
 
-    def hour_count(self):
+    def hour_window(self):
         account = getattr(self.signal, "current_account", "")
-        return self.store.post_slots_last_hour(self.config.data, account if isinstance(account, str) else "")
+        return self.store.post_window(self.config.data, account if isinstance(account, str) else "")
+
+    def hour_count(self):
+        return self.hour_window()[0]
+
+    def ready_count(self):
+        return self.store.one("""SELECT COUNT(*) AS n FROM items i JOIN feeds f ON f.id=i.feed_id
+            WHERE i.status='outbox' AND i.route!='emergency' AND f.enabled=1 AND f.removed=0""")["n"]
 
     def live(self):
         c = self.config.data
@@ -498,13 +525,28 @@ class Engine:
     def maintenance(self):
         return (self.config.path.parent / "maintenance").exists()
 
+    @staticmethod
+    async def wait_for_work(event, timeout):
+        try:
+            async with asyncio.timeout(timeout):
+                await event.wait()
+        except TimeoutError:
+            pass
+        event.clear()
+
     async def _analysis_loop(self):
         while True:
             try:
                 await self.process()
             except Exception as exc:
                 self.store.event("error", "Worker iteration failed: " + type(exc).__name__)
-            await asyncio.sleep(10 if not self.pool_error else 30)
+            if self.pool_error:
+                await asyncio.sleep(30)
+            else:
+                await self.wait_for_work(self.review_ready, 10)
+                # Combine feeds arriving together into one model request.
+                await asyncio.sleep(.5)
+                self.review_ready.clear()
 
     async def _delivery_loop(self):
         while True:
@@ -512,7 +554,7 @@ class Engine:
                 await self.deliver()
             except Exception as exc:
                 self.store.event("error", "Delivery iteration failed: " + type(exc).__name__)
-            await asyncio.sleep(3)
+            await self.wait_for_work(self.delivery_ready, 3)
 
     async def _feedback_loop(self):
         while True:

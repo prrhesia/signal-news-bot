@@ -37,6 +37,19 @@ rolling hour for this group/account, including this one (`📰 1/30` on the
 first post). A slot is reserved before the send and survives restart. A
 partial receipt or timeout keeps the slot even when delivery is uncertain;
 a definite failure to connect releases it. `/queue` shows the same count.
+Two posts can both show `10/10`: if an older slot expired between sends,
+the second send fills the window again. This is a rolling 3,600 seconds,
+not a reset on the clock hour. Use `/queue` for the next normal slot
+and compare **Sent** times, not article publication times.
+
+`/queueage` shows the wait limit for AI review. Use `/queueage 30m` or
+`/queueage 2h` (1 minute–24 hours, default 60 minutes) or set minutes
+under **Settings → Focus & delivery**. Unreviewed entries expire at the
+limit on the next processing pass. Paused time counts, including during
+an upgrade. Manual requeue restarts this timer, not the separate article
+age limit. In live mode the editor waits when no ordinary slots remain
+or enough ready posts are waiting to fill them.
+
 Emergency posts may exceed the limit and still count toward it. Command
 replies don't use post slots. `/footer score on` shows `🎯 86`
 (relevance, not truth). `187/900 calls` is the bot’s remaining daily
@@ -79,6 +92,7 @@ did not identify the model. Footer preferences otherwise affect only future send
 /feed confirm
 /feed instant 12 on
 /queue
+/queueage 30m
 /last
 /errors
 /limit 10
@@ -154,8 +168,9 @@ stories are not automatically re-analyzed; use the dashboard for individual retr
 ### Recaps, feedback and feeds
 
 - `/summary` recaps up to the last 24 hours; supply `1–168` hours to override.
-  It reads only confirmed bot news sent to the configured group, from retained
-  history, excluding pending or completed Signal purges. Hosted recap input is capped
+  It reads retained posts for this group and account, including mixed receipts
+  with evidence of delivery to at least one recipient. Unknown outcomes and
+  pending or completed Signal purges stay out. Hosted recap input is capped
   at 40 posts; if busy, paused, cooled down or out of quota, get the latest updates in
   the same compact bullet format. Recaps don’t spend hourly news slots.
 - `/feedback on` enables 👍 for more related news or 👎 for less, for 45 minutes
@@ -173,7 +188,7 @@ stories are not automatically re-analyzed; use the dashboard for individual retr
   adjustment unchanged does not use an edit. An unconfirmed edit is not retried
   blindly. Older posts without a saved caption use `/why`.
   Ordinary chat and individual votes are not sent to an AI provider.
-- React 🔎 or quote with `/expand` for one follow-up reply on a bot post sent in
+- React 🔍 or 🔎 or quote with `/expand` for one follow-up reply on a bot post sent in
   the last 24 hours. Saved, unused feed details go first and use no AI quota.
   If there are no substantive feed details, the optional **Settings → Web details**
   fallback searches the public headline with Tavily and makes at most one AI
@@ -186,6 +201,8 @@ stories are not automatically re-analyzed; use the dashboard for individual retr
   If a reply is missing, check the private dashboard's **Operational events**
   for the `expansion` event: it distinguishes feed-only replies, search
   configuration and quota, provider availability, citation checks, and Signal.
+  If a queued request was canceled before work started, request it again.
+  A started search or ambiguous send is never automatically repeated.
 - `/storymute on` separately enables ❌ on confirmed posts less than 24 hours old.
   It suppresses close matches of the same development for 24 hours and adds a
   `🔕 Story muted` marker when the post can still be edited. `/storymute list`
@@ -201,10 +218,15 @@ stories are not automatically re-analyzed; use the dashboard for individual retr
 - `/images on` adds up to four distinct photos from the news item's own feed entry.
   `/images min 75` requires an original AI score of 75 or more by default.
   Photos are capped at 1 MB each; size variants and unrelated cards are omitted.
-- `/videos on` attaches one eligible MP4; `/videos min 75` sets its independent
+- `/videos` reports the current setting and the latest 100 sent or uncertain
+  posts in scope. No candidates means no saved clip hints in these records.
+  Candidates without attempts can reflect settings, emergency routing or score;
+  attempts without selection point to download or validation failures.
+  `/videos on` attaches one eligible MP4; `/videos min 75` sets its independent
    original AI score cutoff. On instant feeds only the toggles apply. The bot
    accepts RSS/Atom enclosures, Media RSS, and item-level video markup, including
-   MP4 sources without a filename extension when correctly typed. If a public
+   extensionless sources declared as MP4 or Media RSS `medium="video"` with
+   no explicit MIME type. Downloaded content must still pass validation. If a public
   Nitter item identifies only its own status thumbnail, the bot checks that status's
   video/download link. Clips are capped at 16 MiB and downloaded just before
   sending. HLS-only streams, authenticated instances, and arbitrary embedded
@@ -322,13 +344,17 @@ pre-analysis skips and direct forwards don't have that input record.
 
 ```bash
 cd /root &&
-  sha256sum -c signal-news-bot-1.1.5.tar.gz.sha256 &&
-  mkdir newsbot-update-1.1.5 &&
-  tar -xzf signal-news-bot-1.1.5.tar.gz -C newsbot-update-1.1.5 &&
-  newsbotctl update /root/newsbot-update-1.1.5/signal-news-bot &&
+  sha256sum -c signal-news-bot-1.1.6.tar.gz.sha256 &&
+  mkdir newsbot-update-1.1.6 &&
+  tar -xzf signal-news-bot-1.1.6.tar.gz -C newsbot-update-1.1.6 &&
+  newsbotctl update /root/newsbot-update-1.1.6/signal-news-bot &&
   newsbotctl doctor &&
   cat /opt/signal-news-bot/current/VERSION
 ```
+
+If the VPS requires Java, explicitly prefix the `newsbotctl update` line
+with `env SIGNAL_RUNTIME=jvm`. Check `/version`, `/status`, and `/queueage`
+before `/resume` in preview. Review the dashboard before changing to live.
 
 The updater:
 

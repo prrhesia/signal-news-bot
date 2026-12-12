@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 224" role="img" aria-labelledby="title desc">
+  <title id="title">Signal News Bot · Swift</title>
+  <desc id="desc">Feed entries converge into a single outgoing paper bird.</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2="0.4">
+      <stop stop-color="#0b172b"/><stop offset="1" stop-color="#143958"/>
+    </linearGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1.1" fill="#68d8ea" opacity=".25"/>
+    </pattern>
+  </defs>
+  <rect width="960" height="224" rx="19" fill="url(#night)"/>
+  <path fill="url(#dots)" d="M500 0h440q20 0 20 20v184q0 20-20 20H500z"/>
+  <g font-family="system-ui,sans-serif">
+    <text x="46" y="54" font-size="14" font-weight="700" letter-spacing="3" fill="#76ead7">SWIFT  /  1.1.6</text>
+    <text x="43" y="122" font-size="56" font-weight="750" letter-spacing="-2" fill="#f4faff">Signal News Bot</text>
+    <text x="46" y="170" fill="#b9d6eb" font-size="20">RSS and Atom briefings for your Signal group</text>
+  </g>
+  <g stroke="#67dccc" fill="none" stroke-width="2" stroke-linecap="round">
+    <path d="M584 54h48c45 0 50 58 100 58M540 112h192M584 170h48c45 0 50-58 100-58"/>
+    <circle cx="576" cy="54" r="6"/><circle cx="532" cy="112" r="6"/><circle cx="576" cy="170" r="6"/>
+  </g>
+  <path fill="#7bf4d9" d="M713 69l99 21 91-48-76 83-50 59 9-63z"/>
+  <path fill="#239fb6" d="M786 121l117-79-90 91-36 51z"/>
+  <path fill="#e0fffa" d="M813 133l90-91-46 118z"/>
+</svg>

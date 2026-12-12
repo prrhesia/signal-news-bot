@@ -13,7 +13,7 @@
 {% if i.editor_context is not none %}
 <details><summary>Story context supplied to the editor</summary>
 <p class="muted">Local item IDs from the last completed analysis.</p>
-<p>Recent confirmed: {% for id in i.editor_context.recent %}<code>#{{ id }}</code>{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}<br>
+<p>Recent receipts (including partial): {% for id in i.editor_context.recent %}<code>#{{ id }}</code>{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}<br>
 Related (may include pending or unconfirmed): {% for id in i.editor_context.related %}<code>#{{ id }}</code>{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}</p>
 </details>
 {% endif %}
@@ -81,6 +81,8 @@ Related (may include pending or unconfirmed): {% for id in i.editor_context.rela
 <h1>Settings</h1><p class="muted">All configured group members can also change operational settings through Signal. Use <code>/help</code> for the guide.</p>
 <section><h2>🎯 Focus & delivery</h2><form method="post" action="/settings">{{ csrf_field() }}
 <label>Focus<textarea name="focus" rows="5" maxlength="2000">{{ c.focus }}</textarea></label><label>Exclusions<textarea name="exclude" rows="3" maxlength="2000">{{ c.exclude }}</textarea></label>
+<label>AI queue expiry (minutes)<input type="number" name="queue_minutes" min="1" max="1440" value="{{ c.queue_minutes }}" required></label>
+<p class="muted">Time waiting since intake or requeue, including pauses. Reviewed posts use the separate news age limit.</p>
 <div class="row"><label>Minimum relevance to post<input type="number" name="threshold" min="0" max="100" value="{{ c.threshold }}" required></label><label>Maximum posts/hour<input type="number" name="max_posts_per_hour" min="1" max="300" value="{{ c.max_posts_per_hour }}" required></label><label>Maximum news age (hours)<input type="number" name="max_age_hours" min="1" max="48" value="{{ c.max_age_hours }}" required></label></div><p class="muted">Higher relevance is more selective, not more certain. Exclusions and repeat checks still apply.</p>
 <div class="row"><label>Delivery mode<select name="mode">{% for v in ['preview','live'] %}<option {{ 'selected' if c.mode==v }}>{{ v }}</option>{% endfor %}</select></label><label>Preferred model<select name="preferred_model"><option value="auto" {{ 'selected' if c.preferred_model=='auto' }}>auto</option>{% for m in models %}<option {{ 'selected' if c.preferred_model==m.name }}>{{ m.name }}</option>{% endfor %}</select></label></div>
 <label><input type="checkbox" name="fallback" {{ 'checked' if c.fallback }}> Automatic free-provider fallback</label><label><input type="checkbox" name="paused" {{ 'checked' if c.paused }}> Pause analysis & delivery (feeds still refresh)</label><label><input type="checkbox" name="include_sources" {{ 'checked' if c.include_sources }}> Include source link and allow publisher attribution wording (instant posts always link the source)</label>

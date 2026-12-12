@@ -1,8 +1,30 @@
-# Signal News Bot
+![Signal News Bot — Swift, version 1.1.6](docs/swift.svg)
 
-A self-hosted RSS and Atom news editor for **one trusted Signal group**. It
-uses hosted AI to select on-topic developments, skips repeat coverage, and
-sends short summaries with optional photos or video.
+[**Download installer**](https://github.com/prrhesia/signal-news-bot/releases) ·
+[Fresh install](docs/INSTALL.md) · [Upgrade](docs/OPERATIONS.md#update-procedure) ·
+[Commands](docs/OPERATIONS.md#signal-commands) · [Release notes](docs/CHANGELOG.md)
+
+Turn public feeds into short briefings for **one trusted Signal group**.
+Set the topics that matter, preview what the editor selects, and get a new
+message when the story changes. Run it yourself on a Debian VPS.
+
+> 🌊 🚢 — Westport reopened the ferry terminal after crews cleared the channel.
+>
+> 📰 4/10 · 🎯 88
+>
+> 🕒 3 min ago
+
+*Example with the optional rolling count, relevance score and article age.*
+
+## Swift at a glance
+
+| In the group | What you get |
+| --- | --- |
+| `/queue` · `/queueage 30m` | See when the next slot opens and retire stale items before spending AI calls. |
+| `/summary 12` | Catch up on 12 hours of news, even when some sends have mixed receipts. |
+| `/videos` | See how many clips made it from feed discovery to Signal. |
+| 🔍 or 🔎 · `/expand` | Get unused feed details, or opt in to web searches with source links. |
+| ❌ · `/storymute list` | Mute rewrites of one event and keep genuine follow-ups eligible. |
 
 Runs on Debian 12+ x86_64 (including Debian 13) with Python 3.11+, SQLite,
 systemd, and `signal-cli` (native or Java). No Docker, local model, or
@@ -32,12 +54,12 @@ subscriptions, history, keys, and account state.
 - **Direct feeds:** `/feed instant ID on` skips AI for that feed, always
   includes its safe item link, and retains the hourly cap.
 - **Context:** Reply `/why` for the original decision, or use `/expand` or
-  🔎 for more saved feed details. Optional web fallback adds cited context
+  🔍 / 🔎 for more saved feed details. Optional web fallback adds cited context
   only when there are no unused feed details.
 - **Group controls:** `/status`, `/usage`, `/mode preview`, `/pause`, and
   `/help`. Incoming direct messages don't run commands.
 
-See the [Tempo notes](docs/CHANGELOG.md#115--tempo) for changes in 1.1.5.
+See [how Swift was measured](docs/VERIFICATION.md) for offline results and limits.
 
 ## Privacy and limits
 

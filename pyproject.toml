@@ -1,6 +1,6 @@
 [project]
 name = "signal-news-bot"
-version = "1.1.5"
+version = "1.1.6"
 description = "A lightweight RSS news editor for one trusted Signal group"
 requires-python = ">=3.11"
 

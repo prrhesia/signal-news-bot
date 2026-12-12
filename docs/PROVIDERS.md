@@ -244,6 +244,15 @@ in a single message, with local caps, cooldowns and retired routes marked.
 Use `/usage details ALIAS` or the dashboard for provider snapshots, resets and
 attempt types. Failed attempts are counted within those categories, not extra requests.
 
+Swift tries up to two inference requests per review pass, including fallback,
+and at most one per recap or web expansion. A subsequent pass can retry
+unreviewed articles until expiry. Analysis budgets 50 seconds across routes,
+with a 30-second request timeout. Timeouts shrink the next batch; successful
+reviews gradually restore it. Repeated failures use staggered per-alias
+cooldowns. The editor respects `Retry-After` on 429/503 and waits for a
+reported reset when an analysis route explicitly reports an empty bucket.
+`/queue` can also explain why analysis is waiting despite available AI attempts.
+
 ### When capacity resets
 
 | Counter | Schedule shown by `/usage` |

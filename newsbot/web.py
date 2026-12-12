@@ -132,6 +132,7 @@ def create_app(config, store, pool, signal, engine):
         config.update(focus=str(data["focus"])[:2000], exclude=str(data["exclude"])[:2000], threshold=threshold,
             group_id=group, signal_account=account, preferred_model=preferred, mode=mode,
             max_posts_per_hour=rate, max_age_hours=age, paused="paused" in data,
+            queue_minutes=int(data.get("queue_minutes", config.data["queue_minutes"])),
             fallback="fallback" in data, include_sources="include_sources" in data)
         store.event("config", "Dashboard settings updated")
         raise web.HTTPSeeOther("/?page=settings")

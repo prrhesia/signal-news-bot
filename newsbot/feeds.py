@@ -208,7 +208,15 @@ def video_candidates(entry, base_url):
         for candidate in entry.get(key, [])[:12]:
             if candidate.get("medium") not in {None, "", "video"} or candidate.get("expression") == "sample":
                 continue
-            if url := video_source_url(candidate.get("url") or candidate.get("href"), base_url, candidate.get("type")):
+            value = candidate.get("url") or candidate.get("href")
+            mime = candidate.get("type")
+            # Media RSS may specify only medium=video on an extensionless
+            # CDN URL. The download still needs a valid MIME, MP4 and video track.
+            if candidate.get("medium") == "video" and not mime and isinstance(value, str):
+                if value.partition("?")[0].lower().endswith((".m3u8", ".mpd", ".webm")):
+                    continue
+                mime = "video/mp4"
+            if url := video_source_url(value, base_url, mime):
                 urls.setdefault(canonical_url(url), url)
     return list(urls.values())[:MAX_VIDEO_URLS]
 
@@ -251,12 +259,9 @@ def inline_media(html, url, base_url):
             except (ValueError, TypeError):
                 continue
             # Upstream Nitter puts only a same-status thumbnail in ordinary video RSS entries.
-            if nitter_photo and own_status_url(link, url) and anchor.get_text(" ", strip=True).casefold() == "video":
-                page = url
-                posters.add(key)
-                continue
-            if (nitter_photo and own_status_url(link, url)
-                    and re.search(r"(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)", key, re.I)):
+            if (nitter_photo and own_status_url(link, url) and (
+                    anchor.get_text(" ", strip=True).casefold() == "video" or
+                    re.search(r"(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)", key, re.I))):
                 page = url
                 posters.add(key)
                 continue
@@ -310,6 +315,8 @@ async def fetch_image(session, url):
 class FeedWorker:
     def __init__(self, store, config, session):
         self.store, self.config, self.session = store, config, session
+        self.review_ready = asyncio.Event()
+        self.delivery_ready = asyncio.Event()
 
     def current(self, feed):
         return self.store.one("SELECT id FROM feeds WHERE id=? AND enabled=1 AND removed=0 AND revision=?",
@@ -457,6 +464,8 @@ class FeedWorker:
                                 rules=self.config.rules_key() if route else "", preview=c["mode"] == "preview")
         self.store.db.execute("UPDATE feeds SET etag=?,modified=?,initialized=1 WHERE id=?",
                               (response_headers.get("etag", ""), response_headers.get("last-modified", ""), feed["id"]))
+        if any(row[-1] == "queued" for row in inserts):
+            (self.delivery_ready if route else self.review_ready).set()
 
     async def run(self):
         active = {}

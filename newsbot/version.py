@@ -3,6 +3,13 @@ from pathlib import Path
 
 VERSION = (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip()
 RELEASES = {
+    "1.1.6": ("Swift", (
+        "⚡ Wake the editor and sender as news arrives",
+        "📰 See the next rolling slot in /queue and set /queueage 30m",
+        "🎯 Catch incident rewrites and include partial receipts in /summary",
+        "⏱ Bound provider retries and shrink batches after timeouts",
+        "🎬 Check /videos diagnostics and use 🔍 or 🔎 for details",
+    )),
     "1.1.5": ("Tempo", (
         "📰 Reserve rolling-hour news slots before sending, even across restarts",
         "🔕 Match retitled feed coverage against recent posts and active story mutes",

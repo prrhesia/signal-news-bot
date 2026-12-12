@@ -6,7 +6,8 @@ EXPAND_EMOJI = "🔎"
 
 
 def reaction_emoji(value):
-    return "".join(ch for ch in value if ch not in "\ufe0e\ufe0f" and not 0x1f3fb <= ord(ch) <= 0x1f3ff)
+    normalized = "".join(ch for ch in value if ch not in "\ufe0e\ufe0f" and not 0x1f3fb <= ord(ch) <= 0x1f3ff)
+    return EXPAND_EMOJI if normalized == "🔍" else normalized
 
 
 def utf16_units(text):
