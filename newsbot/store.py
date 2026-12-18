@@ -31,6 +31,7 @@ class Store:
           sent_at REAL DEFAULT 0, signal_timestamp TEXT DEFAULT '',
           UNIQUE(feed_id, guid));
         CREATE INDEX IF NOT EXISTS items_status ON items(status, discovered);
+        CREATE INDEX IF NOT EXISTS queue_newest ON items(published DESC,discovered DESC,id DESC) WHERE status='queued';
         CREATE INDEX IF NOT EXISTS items_url ON items(url);
         CREATE TABLE IF NOT EXISTS usage (
           day TEXT, model TEXT, requests INTEGER DEFAULT 0, tokens INTEGER DEFAULT 0,
@@ -149,10 +150,11 @@ class Store:
     def insert_items(self, rows, images=None, transaction=True, *, route="", rules="", preview=False, videos=None):
         # One transaction per fetched feed, not an SSD fsync for every article.
         with self.db if transaction else nullcontext():
+            item_id = self.db.execute("SELECT MAX(last_id,COALESCE((SELECT MAX(id) FROM items),0)) FROM item_sequence WHERE singleton=1").fetchone()[0]
+            start = item_id
             for row in rows:
                 if not self.seen_article(row[0], row[1], row[2]):
-                    self.db.execute("UPDATE item_sequence SET last_id=MAX(last_id,COALESCE((SELECT MAX(id) FROM items),0))+1 WHERE singleton=1")
-                    item_id = self.db.execute("SELECT last_id FROM item_sequence WHERE singleton=1").fetchone()[0]
+                    item_id += 1
                     state, source = row[-1], route if row[-1] == "queued" else ""
                     photos = images.get(row[2], ()) if images is not None else ()
                     clips, page = videos.get(row[2], ((), "")) if videos else ((), "")
@@ -166,6 +168,9 @@ class Store:
                                     (item_id, *row[:-1], state, photos[0] if photos else "",
                                       json.dumps(photos) if images is not None else "", row[3] if source else "",
                                       reason, rules if source else "", source, json.dumps(clips) if clips else "", page))
+
+            if item_id != start:
+                self.db.execute("UPDATE item_sequence SET last_id=? WHERE singleton=1",(item_id,))
 
     def remove_feed(self, feed_id):
         with self.db:

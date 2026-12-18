@@ -12,14 +12,11 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
-from .ai import ModelPool
+from .nexus import Hub
 from .config import Config
-from .engine import Engine
 from .doctor import doctor
-from .expansion import TavilySearch
-from .feeds import FeedWorker, PublicResolver, parse_opml
+from .feeds import PublicResolver, parse_opml
 from .media import clean_media_spool
-from .signal import Signal
 from .store import Store
 from .ai_check import check_ai
 from .web import create_app
@@ -72,19 +69,18 @@ async def run(args):
         store.close()
         return
     clean_media_spool(directory)
-    connector = aiohttp.TCPConnector(resolver=PublicResolver(), limit=3, family=socket.AF_INET)
+    connector = aiohttp.TCPConnector(resolver=PublicResolver(), limit=8, limit_per_host=3, family=socket.AF_INET)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25), connector=connector, trust_env=False) as feeds_session, \
                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60), trust_env=False) as api_session:
-        pool = ModelPool(store, config, api_session)
-        signal = Signal(config, store, api_session)
-        feed_worker = FeedWorker(store, config, feeds_session)
-        engine = Engine(store, config, pool, signal, feed_worker, TavilySearch(api_session))
-        app = create_app(config, store, pool, signal, engine)
+        hub = Hub(config,store,feeds_session,api_session)
+        engine = hub.groups["G1"]
+        signal = hub.signal
+        app = create_app(config, store, engine.pool, signal, engine,hub)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, args.host, args.port).start()
         print(f"Dashboard listening on {args.host}:{args.port}; mode={config.data['mode']}", flush=True)
-        tasks = [asyncio.create_task(feed_worker.run()), asyncio.create_task(engine.run()),
+        tasks = [asyncio.create_task(hub.run()),
                  asyncio.create_task(signal.listen(engine.command))]
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()

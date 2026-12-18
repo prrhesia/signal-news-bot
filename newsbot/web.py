@@ -2,6 +2,7 @@ import base64
 import binascii
 import secrets
 import time
+from xml.etree import ElementTree as ET
 from pathlib import Path
 
 from aiohttp import web
@@ -17,8 +18,10 @@ from .publishing import model_label
 from .quotas import provider_reset_line
 
 
-def create_app(config, store, pool, signal, engine):
+def create_app(config, store, pool, signal, engine, hub=None, prefix=""):
+    gid = getattr(engine,"gid","G1")
     env = Environment(loader=FileSystemLoader(Path(__file__).parent / "templates"), autoescape=select_autoescape())
+    env.globals.update(prefix=prefix,gid=gid)
     env.filters["when"] = lambda value: time.strftime("%m-%d %H:%M UTC", time.gmtime(value)) if value else "never"
     env.filters["model_label"] = lambda row: model_label(row, exact=True)
     env.filters["duration"] = duration_label
@@ -35,12 +38,19 @@ def create_app(config, store, pool, signal, engine):
         if not authenticated:
             return web.Response(status=401, text="Authentication required", headers={"WWW-Authenticate": 'Basic realm="Signal News Bot", charset="UTF-8"'})
         if request.method == "POST":
-            if engine.maintenance:
+            if (config.path.parent/"maintenance").exists():
                 raise web.HTTPServiceUnavailable(text="Update/maintenance in progress. Try again shortly.")
             data = await request.post()
             if not secrets.compare_digest(str(data.get("csrf", "")).encode(), config.data["csrf"].encode()):
                 raise web.HTTPForbidden(text="Invalid CSRF token")
         try:
+            if hub and request.match_info.get("gid"):
+                target = hub.groups.get(request.match_info["gid"])
+                if not target or target.config.data.get("removed"):
+                    raise web.HTTPNotFound()
+                if not hasattr(target,"handlers"):
+                    target.handlers = create_app(target.config,target.store,target.pool,target.signal,target,hub,"/"+target.gid)
+                handler = target.handlers[handler.__name__]
             response = await handler(request)
         except web.HTTPException as exc:
             response = exc
@@ -100,7 +110,7 @@ def create_app(config, store, pool, signal, engine):
             quotas = pool.status()
             for q in quotas:
                 q["reset"] = provider_reset_line(q["provider"], pool.quota_view(q["name"])["quota"])
-                q["attempts"] = store.usage(q["name"])
+                q["attempts"] = pool.store.usage(q["name"])
         elif page == "settings":
             storage = store.storage()
         html = env.get_template("index.html").render(c=config.data, models=models, quotas=quotas,
@@ -129,16 +139,26 @@ def create_app(config, store, pool, signal, engine):
         account = str(data.get("signal_account", "")).strip()
         if len(account) > 64 or any(c not in "+-0123456789abcdefABCDEF" for c in account):
             raise ValueError("Signal account must be a phone number or account UUID, or blank for the only account.")
+        if hub:
+            if engine.scope[0] and engine.scope != (group,account):
+                raise ValueError("Destinations are fixed. Register a separate group.")
+            if group and any(e is not engine and e.scope[0]==group for e in hub.groups.values()):
+                raise ValueError("Already registered.")
+            if account != engine.scope[1] and len(hub.groups)>1:
+                raise ValueError("Shared account cannot change.")
         config.update(focus=str(data["focus"])[:2000], exclude=str(data["exclude"])[:2000], threshold=threshold,
             group_id=group, signal_account=account, preferred_model=preferred, mode=mode,
             max_posts_per_hour=rate, max_age_hours=age, paused="paused" in data,
             queue_minutes=int(data.get("queue_minutes", config.data["queue_minutes"])),
             fallback="fallback" in data, include_sources="include_sources" in data)
         store.event("config", "Dashboard settings updated")
-        raise web.HTTPSeeOther("/?page=settings")
+        raise web.HTTPSeeOther(prefix+"/?page=settings")
 
     async def preferences(request):
         data = await request.post()
+        if gid!="G1":
+            data=dict(data)
+            data.update({key:config.data[key] for key in ("backup_retention_days","backup_keep")})
         config.update(summary_length=str(data["summary_length"]), footer_model="footer_model" in data,
             footer_usage="footer_usage" in data, footer_age="footer_age" in data,
             footer_hourly="footer_hourly" in data, footer_score="footer_score" in data,
@@ -156,7 +176,7 @@ def create_app(config, store, pool, signal, engine):
             store.execute("DELETE FROM reply_removals")
         engine.cleanup_previews.clear()
         store.event("config", "Dashboard display and retention preferences updated")
-        raise web.HTTPSeeOther("/?page=settings")
+        raise web.HTTPSeeOther(prefix+"/?page=settings")
 
     async def search(request):
         data = await request.post()
@@ -168,7 +188,7 @@ def create_app(config, store, pool, signal, engine):
                 raise ValueError("Enter a Tavily API key before enabling web details.")
             config.update(tavily_key=key, web_expand="web_expand" in data)
         store.event("config", "Web expansion settings updated")
-        raise web.HTTPSeeOther("/?page=settings")
+        raise web.HTTPSeeOther(prefix+"/?page=settings")
 
     async def command(request):
         data = await request.post()
@@ -189,6 +209,8 @@ def create_app(config, store, pool, signal, engine):
         return web.Response(text=html, content_type="text/html")
 
     async def model(request):
+        if gid!="G1":
+            raise web.HTTPForbidden(text="Manage global providers from G1.")
         data = await request.post()
         name = str(data["name"])
         models = [dict(m) for m in config.data["models"]]
@@ -210,9 +232,13 @@ def create_app(config, store, pool, signal, engine):
         if config.data["preferred_model"] not in {"auto", *(m["name"] for m in models)}:
             updates["preferred_model"] = "auto"
         config.update(**updates)
+        if hub:
+            for e in hub.groups.values():
+                if e.gid!="G1":
+                    e.config.sync()
         store.set_model_state(name, quota={})
         store.event("config", "Model configuration updated")
-        raise web.HTTPSeeOther("/?page=models")
+        raise web.HTTPSeeOther(prefix+"/?page=models")
 
     async def upload(request):
         data = await request.post()
@@ -222,7 +248,7 @@ def create_app(config, store, pool, signal, engine):
         feeds = parse_opml(upload.file.read(3_000_001))
         added = sum(store.add_feed(url, title, config.data["poll_seconds"]) for url, title in feeds)
         store.event("feeds", f"OPML imported: {added} new subscriptions. First fetch establishes baseline, not a news flood.")
-        raise web.HTTPSeeOther("/?page=feeds")
+        raise web.HTTPSeeOther(prefix+"/?page=feeds")
 
     async def feed(request):
         data = await request.post()
@@ -235,7 +261,7 @@ def create_app(config, store, pool, signal, engine):
                       (interval, int(enabled), int(instant), time.time() + interval, feed_id))
         if not instant:
             store.requeue_direct("instant", feed_id)
-        raise web.HTTPSeeOther("/?page=feeds")
+        raise web.HTTPSeeOther(prefix+"/?page=feeds")
 
     async def action(request):
         data = await request.post()
@@ -270,13 +296,34 @@ def create_app(config, store, pool, signal, engine):
                 store.update_item(item_id, status="skipped", reason="Dismissed by dashboard operator")
         else:
             raise ValueError("Unknown action.")
-        raise web.HTTPSeeOther("/?page=news")
+        raise web.HTTPSeeOther(prefix+"/?page=news")
+
+    async def export(request):
+        root=ET.Element("opml",version="2.0")
+        body=ET.SubElement(root,"body")
+        for row in store.rows("SELECT title,url FROM feeds WHERE removed=0"):
+            ET.SubElement(body,"outline",text=row["title"] or row["url"],type="rss",xmlUrl=row["url"])
+        return web.Response(body=ET.tostring(root,encoding="utf-8"),content_type="application/xml",
+                            headers={"Content-Disposition":f"attachment; filename={gid}.opml"})
+
+    async def manage(request):
+        if not hub:
+            raise web.HTTPNotFound()
+        hub.manage(await request.post())
+        raise web.HTTPSeeOther("/groups")
 
     async def groups(request):
         try:
             groups = await signal.rpc("listGroups")
         except Exception:
-            return web.Response(status=503, text="Cannot contact signal-cli. Check its service and linked account.")
+            if not hub:
+                return web.Response(status=503, text="Cannot contact signal-cli. Check its service and linked account.")
+            groups=[]
+        if hub:
+            if hub.pair and hub.pair[1]<time.monotonic():
+                hub.pair=None
+            return web.Response(text=env.get_template("profiles.html").render(groups=groups,hub=hub,csrf=hub.config.data["csrf"],
+                version=VERSION,page="groups",audit=hub.store.rows("SELECT at,detail FROM events WHERE kind='admin' ORDER BY id DESC LIMIT 12")),content_type="text/html")
         return web.Response(text=env.get_template("groups.html").render(groups=groups, version=VERSION, page="settings"), content_type="text/html")
 
     async def health(request):
@@ -289,10 +336,17 @@ def create_app(config, store, pool, signal, engine):
             return web.Response(status=503, text="Cannot load the free catalog. Existing configuration is unchanged.")
         return web.Response(text=env.get_template("catalog.html").render(models=models, version=VERSION, page="models"), content_type="text/html")
 
-    app.add_routes([web.get("/", index), web.get("/help", index), web.post("/settings", settings), web.post("/model", model),
+    routes=[web.get("/", index), web.get("/help", index), web.post("/settings", settings), web.post("/model", model),
                     web.post("/search", search),
                     web.post("/preferences", preferences), web.post("/command", command),
                     web.post("/import", upload), web.post("/feeds/add", subscribe), web.post("/feeds/{id}", feed),
                     web.post("/action", action),
-                    web.get("/groups", groups), web.get("/health", health), web.get("/catalog", catalog)])
+                    web.get("/groups", groups), web.get("/health", health), web.get("/catalog", catalog),web.get("/export",export)]
+    if prefix:
+        return {r.handler.__name__:r.handler for r in routes}
+    app.add_routes(routes)
+    if hub:
+        app.router.add_post("/manage",manage)
+        for route in routes:
+            app.router.add_route(route.method,"/{gid:G[0-9]+}"+route.path,route.handler)
     return app

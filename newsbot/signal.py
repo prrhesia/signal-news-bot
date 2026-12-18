@@ -37,16 +37,29 @@ class SignalNotSent(SignalError):
 class Signal:
     def __init__(self, config, store, session):
         self.config, self.store, self.session = config, store, session
+        self.parent = None
         self.connected = False
         self.last_event = None
         self.discovered_account = None
         self.account_ids = {}
 
     @property
+    def connected(self):
+        return self.parent.connected if self.parent else self._connected
+
+    @connected.setter
+    def connected(self, value):
+        self._connected = value
+
+    @property
     def current_account(self):
+        if self.parent:
+            return self.parent.current_account
         return self.config.data["signal_account"] or self.discovered_account or ""
 
     async def resolve_account(self):
+        if self.parent:
+            return await self.parent.resolve_account()
         if self.current_account:
             return self.current_account
         accounts = await self.accounts()
@@ -62,6 +75,9 @@ class Signal:
         params = dict(params or {})
         if method != "listAccounts":
             params["account"] = await self.resolve_account()
+        if method in ("send", "remoteDelete") and "groupId" in params:
+            if getattr(self,"disabled",lambda:False)() or params["groupId"] != self.config.data["group_id"] or params["account"] != self.current_account:
+                raise SignalNotSent("Inactive destination")
         async with self.session.post(self.config.data["signal_url"] + "/api/v1/rpc",
                     json={"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method, "params": params},
                     timeout=aiohttp.ClientTimeout(total=60), allow_redirects=False) as r:
@@ -86,7 +102,7 @@ class Signal:
         return accounts
 
     async def owns(self, authors):
-        selected = self.config.data["signal_account"] or self.discovered_account
+        selected = self.current_account
         if not selected or selected.casefold() not in self.account_ids:
             if not selected or not any(str(a).casefold() == selected.casefold() for a in authors):
                 if not self.store.maintenance_due("signal-accounts", 60) and selected:
@@ -140,7 +156,7 @@ class Signal:
         params = params.get("result", params)
         if not isinstance(params, dict):
             return None
-        account = self.config.data["signal_account"] or self.discovered_account
+        account = self.current_account
         incoming_account = params.get("account")
         if account and isinstance(incoming_account, str):
             identity = account.casefold()
@@ -188,6 +204,30 @@ class Signal:
             return body[:2500], source, {"group": group}
         return body[:2500], source
 
+    async def handle(self,data,command):
+        incoming = self.incoming(data)
+        if incoming:
+            scope = (self.config.data["group_id"], self.config.data["signal_account"])
+            reply = await command(*incoming)
+            if reply and scope == (self.config.data["group_id"], self.config.data["signal_account"]):
+                cmd = incoming[0].partition(" ")[0].casefold()
+                cleanup = self.config.data["reply_cleanup"] and cmd not in KEEP_REPLIES
+                if cleanup:
+                    if not isinstance(reply, SignalText):
+                        reply = SignalText(reply)
+                    reply = insert_styled(reply, len(reply), f"\n⏳ {REPLY_TTL // 60}m", "ITALIC")
+                author = self.current_account
+                try:
+                    result = await self.send(reply)
+                except SignalError as exc:
+                    if not cleanup or not exc.delivered_some:
+                        raise
+                    result = {"timestamp": exc.signal_timestamp}
+                    self.store.event("signal", "Routine reply partially delivered; cleanup scheduled.")
+                current = (self.config.data["group_id"], self.config.data["signal_account"])
+                if cleanup and self.config.data["reply_cleanup"] and current == scope:
+                    arm_reply(self.store, cmd, result, scope, author or self.current_account)
+
     async def listen(self, command):
         while True:
             try:
@@ -206,28 +246,11 @@ class Signal:
                             lines.append(line[5:].lstrip())
                         elif line == "" and lines:
                             try:
-                                incoming = self.incoming(json.loads("\n".join(lines)))
-                                if incoming:
-                                    scope = (self.config.data["group_id"], self.config.data["signal_account"])
-                                    reply = await command(*incoming)
-                                    if reply and scope == (self.config.data["group_id"], self.config.data["signal_account"]):
-                                        cmd = incoming[0].partition(" ")[0].casefold()
-                                        cleanup = self.config.data["reply_cleanup"] and cmd not in KEEP_REPLIES
-                                        if cleanup:
-                                            if not isinstance(reply, SignalText):
-                                                reply = SignalText(reply)
-                                            reply = insert_styled(reply, len(reply), f"\n⏳ {REPLY_TTL // 60}m", "ITALIC")
-                                        author = self.current_account
-                                        try:
-                                            result = await self.send(reply)
-                                        except SignalError as exc:
-                                            if not cleanup or not exc.delivered_some:
-                                                raise
-                                            result = {"timestamp": exc.signal_timestamp}
-                                            self.store.event("signal", "Routine reply partially delivered; cleanup scheduled.")
-                                        current = (self.config.data["group_id"], self.config.data["signal_account"])
-                                        if cleanup and self.config.data["reply_cleanup"] and current == scope:
-                                            arm_reply(self.store, cmd, result, scope, author or self.current_account)
+                                data = json.loads("\n".join(lines))
+                                if hasattr(self, "router"):
+                                    await self.router.route(data)
+                                else:
+                                    await self.handle(data,command)
                             except Exception:
                                 self.store.event("signal", "Command handling failed; see status and service connectivity")
                             lines = []

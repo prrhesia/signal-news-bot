@@ -82,7 +82,7 @@ restore_snapshot() {
   activate_release "$release"
   # Group messages cannot be rolled back. Never automatically repost from old history.
   runuser -u newsbot -- env PYTHONPATH="$release" "$release/.venv/bin/python" -c \
-    'import sys; from pathlib import Path; from newsbot.config import Config; Config(Path(sys.argv[1])/"config.json").update(paused=True, mode="preview")' "$DATA"
+    'import sys; from pathlib import Path; from newsbot.config import Config; c=Config(Path(sys.argv[1])/"config.json"); c.update(paused=True, mode="preview", profiles={k:dict(v,paused=True,mode="preview") for k,v in c.data.get("profiles",{}).items()})' "$DATA"
 }
 
 ready_check() {

@@ -1,5 +1,7 @@
 # Operation, updates and recovery
 
+[Nexus group management, administrator pairing and provider sharing](NEXUS.md)
+
 ## Normal commands (root on the VPS)
 
 ```bash
@@ -133,8 +135,7 @@ did not identify the model. Footer preferences otherwise affect only future send
 /cleanup confirm
 ```
 
-Every member of the configured group may use these commands. Other groups and DMs
-cannot control the bot. API keys, upgrades and shell commands are never available
+Members can use these commands when enabled for their registered group. Private administration requires pairing. API keys, upgrades and shell commands are never available
 through Signal. Commands are replay-deduplicated and must be recent (ten minutes).
 
 Model changes apply to future analysis; already generated posts retain their original
@@ -228,7 +229,7 @@ stories are not automatically re-analyzed; use the dashboard for individual retr
    extensionless sources declared as MP4 or Media RSS `medium="video"` with
    no explicit MIME type. Downloaded content must still pass validation. If a public
   Nitter item identifies only its own status thumbnail, the bot checks that status's
-  video/download link. Clips are capped at 16 MiB and downloaded just before
+  video/download link. Clips are capped at 10 MB and downloaded just before
   sending. HLS-only streams, authenticated instances, and arbitrary embedded
   players aren't supported. Unavailable media is omitted. An unconfirmed
   Signal send is never retried as a text copy.
@@ -320,6 +321,8 @@ and normal fallback/cooldown applies. Changes invalidate pending decisions.
 
 ### Update procedure
 
+The example selects JVM. For a native installation omit the environment override to inherit the existing runtime. For multiple profiles, pause all and put each in preview before upgrading.
+
 Your code and data are separate. An update does **not** replace the data directory.
 
 After updating, test reactions on a **new** eligible bot post if needed.
@@ -344,10 +347,10 @@ pre-analysis skips and direct forwards don't have that input record.
 
 ```bash
 cd /root &&
-  sha256sum -c signal-news-bot-1.1.6.tar.gz.sha256 &&
-  mkdir newsbot-update-1.1.6 &&
-  tar -xzf signal-news-bot-1.1.6.tar.gz -C newsbot-update-1.1.6 &&
-  newsbotctl update /root/newsbot-update-1.1.6/signal-news-bot &&
+  sha256sum -c signal-news-bot-1.1.7.tar.gz.sha256 &&
+  mkdir newsbot-update-1.1.7 &&
+  tar -xzf signal-news-bot-1.1.7.tar.gz -C newsbot-update-1.1.7 &&
+  env SIGNAL_RUNTIME=jvm newsbotctl update /root/newsbot-update-1.1.7/signal-news-bot &&
   newsbotctl doctor &&
   cat /opt/signal-news-bot/current/VERSION
 ```

@@ -3,6 +3,13 @@ from pathlib import Path
 
 VERSION = (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip()
 RELEASES = {
+    "1.1.7": ("Nexus", (
+        "👥 Independent groups on one Signal account",
+        "⚖️ Share provider budgets with equal, ranked or custom weights",
+        "🔐 Pair a private administrator from the dashboard",
+        "🔕 Mute related coverage and prioritize fresh articles",
+        "🎬 Discover Nitter clips up to 10 MB",
+    )),
     "1.1.6": ("Swift", (
         "⚡ Wake the editor and sender as news arrives",
         "📰 See the next rolling slot in /queue and set /queueage 30m",

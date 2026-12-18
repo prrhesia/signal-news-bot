@@ -1,10 +1,10 @@
-![Signal News Bot — Swift, version 1.1.6](docs/swift.svg)
+![Signal News Bot — Nexus, version 1.1.7](docs/swift.svg)
 
 [**Download installer**](https://github.com/prrhesia/signal-news-bot/releases) ·
 [Fresh install](docs/INSTALL.md) · [Upgrade](docs/OPERATIONS.md#update-procedure) ·
 [Commands](docs/OPERATIONS.md#signal-commands) · [Release notes](docs/CHANGELOG.md)
 
-Turn public feeds into short briefings for **one trusted Signal group**.
+Turn public feeds into short briefings for **multiple Signal groups**.
 Set the topics that matter, preview what the editor selects, and get a new
 message when the story changes. Run it yourself on a Debian VPS.
 
@@ -16,7 +16,11 @@ message when the story changes. Run it yourself on a Debian VPS.
 
 *Example with the optional rolling count, relevance score and article age.*
 
-## Swift at a glance
+## Nexus at a glance
+
+[Set up groups, AI priority and private administration](docs/NEXUS.md).
+One Signal account serves separate newsrooms. The existing destination stays
+G1. Each new profile starts paused in preview with member commands disabled.
 
 | In the group | What you get |
 | --- | --- |
@@ -57,16 +61,16 @@ subscriptions, history, keys, and account state.
   🔍 / 🔎 for more saved feed details. Optional web fallback adds cited context
   only when there are no unused feed details.
 - **Group controls:** `/status`, `/usage`, `/mode preview`, `/pause`, and
-  `/help`. Incoming direct messages don't run commands.
+  `/help`. Private administration requires dashboard pairing.
 
-See [how Swift was measured](docs/VERIFICATION.md) for offline results and limits.
+See [how Nexus was measured](docs/VERIFICATION.md) for offline results and limits.
 
 ## Privacy and limits
 
 - The first feed fetch establishes a baseline. Preview doesn't automatically
   send news, and a send that Signal couldn't confirm is never retried blindly.
-- All members of the configured group can use group commands. Other groups
-  and incoming DMs cannot control the bot. Choose the group accordingly.
+- G1 retains member commands by default. Review permissions for every group.
+  Only the approved administrator can use private controls.
 - Keep the dashboard and unauthenticated Signal RPC off the public internet.
   Secrets stay in the private dashboard/config; don't put account data,
   real feeds, or private logs in issue reports.

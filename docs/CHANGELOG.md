@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.7 — Nexus
+
+- Run independent group profiles with one account, listener, dashboard and provider budget. Pair a private administrator and set equal, ranked or custom shares.
+- Coalesce simultaneous matching feed requests, skip unchanged bodies, prioritize recently published candidates and shorten transient failure waits. Compare feed and post-intake delay with /queue.
+- Broaden active /storymute matching with named subjects and keep changed outcomes eligible. Resolve additional same-status Nitter video links and enforce a 10 MB MP4 ceiling.
+- Review [Nexus setup](NEXUS.md) before enabling additional groups.
+
 ## 1.1.6 — Swift
 
 - Wake the editor on feed intake and the sender on selection. Coalesce nearby

@@ -1,5 +1,6 @@
 """Expiring, reversible mutes for a specific news development."""
 
+import re
 import time
 
 from .controls import duration
@@ -19,6 +20,16 @@ def active_mute(engine, item_id, now):
                                  (item_id, *engine.scope, now)))
 
 
+def same_topic(title, prior, shared):
+    def names(text):
+        return {w.lower() for w in re.findall(r"\b[A-Z][\w-]{3,}", text)}
+    current, old = names(title), names(prior)
+    if current and old and not current & old:
+        return False
+    anchors = {w for w in shared if len(w) >= 5 and not w.isdecimal()}
+    return len(anchors) >= 2 and bool(anchors & current & old)
+
+
 def muted_story(engine, item, summary):
     if not engine.config.data["story_mute"] or not engine.scope[0]:
         return None
@@ -34,10 +45,16 @@ def muted_story(engine, item, summary):
         old_title = terms(row["title"])
         if row["id"] == item["id"]:
             return row
+        shared = title & old_title
         if len(title) >= 5 and title == old_title:
             if not feed_reports_change(item, row, feed_words, old_title | description_terms(row)):
                 return row
             continue
+        old_words = old_title | description_terms(row)
+        if (len(shared) >= 3 and len(shared) * 2 >= min(len(title), len(old_title))
+                and not feed_reports_change(item, row, feed_words, old_words)):
+            if same_topic(item["title"],row["title"],shared):
+                return row
         candidates.append((row, old_title, terms(row["summary"])))
     return local_duplicate(item, summary, candidates)
 
@@ -67,7 +84,7 @@ def storymute_command(engine, arg):
         if arg:
             config.update(story_mute=arg == "on")
         return notice("🔕 Story mute: " + toggle(config.data["story_mute"]),
-                      "❌ mutes one story for 24h · /storymute list")
+                      "❌ mutes related coverage for 24h · /storymute list")
     action, _, value = arg.partition(" ")
     if action == "list" and (not value or value.isascii() and value.isdigit() and 0 < len(value) <= 2 and int(value)):
         page = int(value or 1)

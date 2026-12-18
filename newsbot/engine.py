@@ -57,7 +57,7 @@ class Engine:
         if len(self.last_command) > 2000:
             self.last_command.clear()
         now = time.time()
-        if source != "web" and now - self.last_command.get(source, 0) < 2:
+        if source not in ("web","admin:"+getattr(self,"gid","")) and now - self.last_command.get(source, 0) < 2:
             return None
         self.last_command[source] = now
         name, _, arg = body.partition(" ")
@@ -204,7 +204,7 @@ class Engine:
 
     async def process(self):
         c = self.config.data
-        if c["paused"] or self.maintenance:
+        if c["paused"] or self.maintenance or getattr(self, "global_pause", lambda: False)():
             return
         now = time.time()
         cutoff = now - c["max_age_hours"] * 3600
@@ -224,7 +224,7 @@ class Engine:
             if self.ready_count() >= available:
                 return
         items = self.store.rows("""SELECT i.*,f.title AS feed_title FROM items i JOIN feeds f ON f.id=i.feed_id
-            WHERE i.status='queued' AND f.removed=0 AND f.enabled=1 ORDER BY i.discovered DESC,i.id DESC LIMIT ?""",
+            WHERE i.status='queued' AND f.removed=0 AND f.enabled=1 ORDER BY i.published DESC,i.discovered DESC,i.id DESC LIMIT ?""",
                                 (min(c["batch_size"], getattr(self.pool, "batch_limit", None) or c["batch_size"]),))
         if not items:
             self.pool_error = ""
@@ -266,7 +266,7 @@ class Engine:
             self.pool_error = message
             return
         self.pool_error = ""
-        if self.config.rules_key() != rules or c["paused"] or self.maintenance or c["mode"] != mode:
+        if self.config.rules_key() != rules or c["paused"] or self.maintenance or c["mode"] != mode or getattr(self,"global_pause",lambda:False)():
             return
         provenance = self.pool.last_success
         if provenance.get("alias", model) != model:
@@ -278,6 +278,8 @@ class Engine:
         original = {item["id"]: item for item in items}
         scope = self.scope
         self.store.expire_queue(c, time.time())
+        if len(items) >= (getattr(self.pool,"batch_limit",None) or c["batch_size"]):
+            self.review_ready.set()
         for d in decisions:
             item = original[d["id"]]
             shift = preference_delta(item, preferences, c["feedback_weight"])
@@ -341,7 +343,7 @@ class Engine:
 
     def live(self):
         c = self.config.data
-        return not (c["paused"] or self.maintenance) and c["mode"] == "live" and c["group_id"] and self.signal.connected
+        return not (c["paused"] or self.maintenance or getattr(self, "global_pause", lambda: False)()) and c["mode"] == "live" and c["group_id"] and self.signal.connected
 
     def media_enabled(self, item, kind):
         c = self.config.data
@@ -523,7 +525,7 @@ class Engine:
 
     @property
     def maintenance(self):
-        return (self.config.path.parent / "maintenance").exists()
+        return (self.config.path.parent / "maintenance").exists() or getattr(self, "disabled", lambda: False)()
 
     @staticmethod
     async def wait_for_work(event, timeout):
@@ -541,11 +543,11 @@ class Engine:
             except Exception as exc:
                 self.store.event("error", "Worker iteration failed: " + type(exc).__name__)
             if self.pool_error:
-                await asyncio.sleep(30)
+                await asyncio.sleep(5)
             else:
-                await self.wait_for_work(self.review_ready, 10)
+                await self.wait_for_work(self.review_ready, 5)
                 # Combine feeds arriving together into one model request.
-                await asyncio.sleep(.5)
+                await asyncio.sleep(.2)
                 self.review_ready.clear()
 
     async def _delivery_loop(self):
@@ -554,7 +556,7 @@ class Engine:
                 await self.deliver()
             except Exception as exc:
                 self.store.event("error", "Delivery iteration failed: " + type(exc).__name__)
-            await self.wait_for_work(self.delivery_ready, 3)
+            await self.wait_for_work(self.delivery_ready, 2)
 
     async def _feedback_loop(self):
         while True:

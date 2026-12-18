@@ -1,0 +1,39 @@
+{% extends 'base.html' %}
+{% macro form(op) %}<form method="post" action="/manage"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="op" value="{{ op }}">{% endmacro %}
+{% block content %}
+<h1>Groups & administration</h1>
+{{ form("global") }}<button>{{ 'Resume all' if hub.paused() else 'Pause all' }}</button> Individual pauses are preserved.</form>
+<div class="grid">
+{% for key,e in hub.groups.items() if not e.config.data.get('removed') %}
+{% set c=e.config.data %}
+<section><h2>{{ key }} · {{ c.get('label',key) }}</h2>
+<p>{{ 'Disabled' if e.disabled() else 'Paused' if c.paused else c.mode }} · {{ e.hour_count() }}/{{ c.max_posts_per_hour }} slots</p>
+<p><a href="/{{ key }}/">Overview</a> · <a href="/{{ key }}/?page=settings">Settings</a> · <a href="/{{ key }}/?page=feeds">Feeds</a> · <a href="/{{ key }}/export">OPML</a> · <a href="/{{ key }}/?page=news">History</a></p>
+<pre>{{ hub.scheduler.usage(key) }}</pre>
+{{ form("profile") }}<input type="hidden" name="gid" value="{{ key }}">
+<label>Display name<input name="label" maxlength="64" value="{{ c.get('label',key) }}"></label>
+{% for field,title,state in [('enabled','Enabled',c.get('enabled',true)),('paused','Paused',c.paused),('live','Live delivery',c.mode=='live'),('members','Allow all group members to use commands',c.get('members',true))] %}
+<label><input type="checkbox" name="{{ field }}" {{ 'checked' if state }}> {{ title }}</label>{% endfor %}
+<details><summary>Remove profile</summary>Type {{ key }} to archive permanently. Local data is retained and the destination stays reserved.<input name="remove" autocomplete="off"></details>
+<button>Save {{ key }}</button></form></section>
+{% endfor %}</div>
+<section><h2>Register a group</h2>
+<p>Set the first destination under G1 Settings. Invite the same bot account to each additional group. New profiles start paused in preview. Member commands start off.</p>
+{% for group in groups %}<p>{{ group.name }} · Member {{ group.isMember }}</p><pre>{{ group.id }}</pre>{% else %}<p>No groups returned. Check the local Signal connection.</p>{% endfor %}
+{{ form('register') }}<label>Display name<input name="label" required maxlength="64"></label><label>Signal group ID<input name="destination" required></label>
+<label>Copy selected options from<select name="copy">{% for key,e in hub.groups.items() if not e.config.data.get('removed') %}<option>{{ key }}</option>{% endfor %}</select></label>
+{% for field in ['editorial','format','media','limits','ai','feeds'] %}<label><input type="checkbox" name="{{ field }}"> {{ field }}</label>{% endfor %}
+<button>Register in preview</button></form></section>
+<section><h2>AI distribution</h2><pre>{{ hub.scheduler.priority('') }}</pre>
+{{ form('priority') }}<label>Enter equal, rank G1 G2, weights G1=3 G2=1 or borrowing on/off<input name="policy" required></label><button>Apply policy</button></form></section>
+<section><h2>Administrator access</h2>
+{% set admin=hub.config.data.get('admin','') %}
+<p>{{ '••••'+admin[-8:] if admin else 'No identity paired' }} · {{ 'Enabled' if hub.config.data.get('dm') else 'Off' }}</p>
+{% if hub.pair %}
+{% if hub.pair[2] %}
+{{ form('approve') }}<input type="hidden" name="attempt" value="{{ hub.pair[0] }}"><button>Approve ••••{{ hub.pair[2][-8:] }}</button></form>
+{% else %}<p>Privately send this once from your own Signal account within five minutes. Refresh this page and approve only your attempt.</p><pre>/pair {{ hub.pair[0] }}</pre>{% endif %}
+{% endif %}
+{% for op in ['pair','enable','disable','revoke'] if op=='pair' or admin %}{{ form(op) }}<button>{{ op|capitalize }}</button></form>{% endfor %}
+{% for row in audit %}<p>{{ row.at|when }} · {{ row.detail }}</p>{% endfor %}</section>
+{% endblock %}

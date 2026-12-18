@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import calendar
+import hashlib
 import ipaddress
 import json
 import re
@@ -111,6 +112,8 @@ async def fetch_public(session, url, headers=None, max_bytes=3_000_000, final_ur
             r.raise_for_status()
         data = bytearray()
         if r.status != 304:
+            if (getattr(r, "content_length", None) or 0) > max_bytes:
+                raise ValueError("Response exceeds size limit")
             async for chunk in r.content.iter_chunked(65536):
                 data.extend(chunk)
                 if len(data) > max_bytes:
@@ -140,6 +143,9 @@ def signalled_feed_url(url):
 
 
 def image_candidate(candidate, base_url):
+    size = str(candidate.get("length") or candidate.get("filesize") or "")
+    if size.isdecimal() and (len(size)>10 or int(size)>1_000_000):
+        return ""
     try:
         url = urljoin(base_url, candidate.get("url") or candidate.get("href") or candidate.get("src") or "")
     except (ValueError, TypeError):
@@ -206,6 +212,9 @@ def video_candidates(entry, base_url):
     urls = {}
     for key in ("media_content", "enclosures"):
         for candidate in entry.get(key, [])[:12]:
+            size = str(candidate.get("length") or candidate.get("filesize") or "")
+            if size.isdecimal() and (len(size) > 10 or int(size) > 10_000_000):
+                continue
             if candidate.get("medium") not in {None, "", "video"} or candidate.get("expression") == "sample":
                 continue
             value = candidate.get("url") or candidate.get("href")
@@ -235,8 +244,17 @@ def inline_media(html, url, base_url):
     page = ""
     same_feed = urlsplit(url).hostname == urlsplit(base_url).hostname
     looks_nitter = same_feed and bool(STATUS_PATH.fullmatch(urlsplit(url).path))
+    if looks_nitter:
+        for anchor in html.select("a[href]", limit=24):
+            if anchor.find_parent(["blockquote", "aside"]) or anchor.find_parent(class_="quote"):
+                continue
+            link = anchor["href"]
+            if own_status_url(urljoin(url, link), url) and anchor.get_text(strip=True).casefold() in {"video", "watch video", "▶"}:
+                page = url
+            if clip := safe_video_url(link, url):
+                clips.setdefault(canonical_url(clip), clip)
     for tag in html.find_all("video", limit=4):
-        if tag.find_parent(["blockquote", "aside"]):
+        if tag.find_parent(["blockquote", "aside"]) or tag.find_parent(class_="quote"):
             continue
         if poster := image_candidate({"src": tag.get("poster")}, url):
             posters.add(canonical_url(poster))
@@ -245,7 +263,7 @@ def inline_media(html, url, base_url):
                 clips.setdefault(canonical_url(clip), clip)
 
     for tag in html.find_all("img", src=True, limit=12):
-        if tag.find_parent(["blockquote", "aside", "video"]) or not (candidate := image_candidate(tag, url)):
+        if tag.find_parent(["blockquote", "aside", "video"]) or tag.find_parent(class_="quote") or not (candidate := image_candidate(tag, url)):
             continue
         key = canonical_url(candidate)
         if key in posters:
@@ -253,6 +271,10 @@ def inline_media(html, url, base_url):
         anchor = tag.find_parent("a", href=True)
         nitter_photo = (looks_nitter and urlsplit(candidate).hostname == urlsplit(url).hostname
                         and urlsplit(candidate).path.startswith("/pic/"))
+        if nitter_photo and not anchor and re.search(r"(?:ext_tw|amplify|tweet)_video_thumb", key, re.I):
+            page = url
+            posters.add(key)
+            continue
         if anchor:
             try:
                 link = canonical_url(urljoin(url, anchor["href"]))
@@ -315,6 +337,7 @@ async def fetch_image(session, url):
 class FeedWorker:
     def __init__(self, store, config, session):
         self.store, self.config, self.session = store, config, session
+        self.fingerprints = {}
         self.review_ready = asyncio.Event()
         self.delivery_ready = asyncio.Event()
 
@@ -356,6 +379,15 @@ class FeedWorker:
         except (ValueError, aiohttp.ClientError):
             return "⚠️ Feed was unreachable, unsafe, or too large; nothing was added."
 
+    async def download(self, url, headers, previous=None):
+        async with asyncio.timeout(25):
+            status, data, response, base = await fetch_public(self.session, url, headers, final_url=True)
+            if status == 304:
+                return None, response, base, previous
+            digest = (base,hashlib.sha256(data).digest())
+            parsed = None if digest == previous else await asyncio.to_thread(feedparser.parse, data)
+            return parsed, response, base, digest
+
     async def poll(self, feed):
         headers = dict(FEED_HEADERS)
         if feed["etag"]:
@@ -364,16 +396,25 @@ class FeedWorker:
             headers["If-Modified-Since"] = feed["modified"]
         now = time.time()
         try:
-            async with asyncio.timeout(25):
-                status, data, response_headers, base_url = await fetch_public(self.session, feed["url"], headers, final_url=True)
-            if status != 304:
-                parsed = await asyncio.to_thread(feedparser.parse, data)
+            shared = getattr(self, "shared", None)
+            identity = (feed["id"], feed.get("revision",0))
+            previous = self.fingerprints.get(identity) if feed["initialized"] else None
+            if shared is None:
+                result = await self.download(feed["url"], headers, previous)
+            else:
+                key = (feed["url"], feed["etag"], feed["modified"], previous)
+                result = await shared.fetch(key, self.download, feed["url"], headers, previous)
+            parsed, response_headers, base_url, digest = result
+            if parsed is not None:
                 if not parsed.version:
                     raise ValueError("Response is not a recognized RSS/Atom feed")
                 if not self.current(feed):
                     return
                 with self.store.db:
-                    self.ingest(feed, parsed, response_headers, now, base_url)
+                    self.ingest(feed, parsed, response_headers, time.time(), base_url)
+                if len(self.fingerprints)>=4096:
+                    self.fingerprints.clear()
+                self.fingerprints[identity] = digest
             if not self.current(feed):
                 return
             self.store.execute("UPDATE feeds SET checked=?,next_poll=?+interval,failures=0,error='' WHERE id=?",
@@ -406,9 +447,7 @@ class FeedWorker:
             entry_videos = video_candidates(entry, base_url)
             video_claims.update(canonical_url(clip) for clip in entry_videos)
             guid = str(entry.get("id") or url or title)[:2000]
-            if self.store.seen_article(feed["id"], guid, url):
-                continue
-            if self.store.one("SELECT id FROM items WHERE url=? OR (feed_id=? AND guid=?) LIMIT 1", (url, feed["id"], guid)):
+            if self.store.one("SELECT id FROM items WHERE url=? OR (feed_id=? AND guid=?) LIMIT 1", (url, feed["id"], guid)) or self.store.seen_article(feed["id"], guid, url):
                 continue
             summary = entry.get("summary", "") or next((c.get("value", "") for c in entry.get("content", [])), "")
             date = entry.get("published_parsed") or entry.get("updated_parsed")
@@ -475,10 +514,13 @@ class FeedWorker:
                     if task.done():
                         task.result()
                         del active[task]
+                if getattr(self, "disabled", lambda: False)():
+                    await asyncio.sleep(3)
+                    continue
                 busy = set(active.values())
                 due = self.store.rows("SELECT * FROM feeds WHERE enabled=1 AND next_poll<=? ORDER BY next_poll LIMIT 6", (time.time(),))
                 for feed in due:
-                    if len(active) >= 3:
+                    if len(active) >= 5:
                         break
                     if feed["id"] not in busy:
                         active[asyncio.create_task(self.poll(feed))] = feed["id"]

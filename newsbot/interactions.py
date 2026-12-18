@@ -185,7 +185,7 @@ def expansion_blocker(engine, row, scope, author):
     if not engine.live():
         if engine.maintenance:
             return "maintenance is active"
-        if c["paused"]:
+        if c["paused"] or getattr(engine,"global_pause",lambda:False)():
             return "posting is paused"
         if c["mode"] != "live":
             return "posting is in preview"
@@ -279,7 +279,7 @@ async def process_expansion(engine, item_id, scope, author):
         return
     store.execute("UPDATE items SET expanded=1 WHERE id=? AND expanded=2", (item_id,))
     reply = await web_details(engine.search, engine.pool, row["title"], key, lambda: not blocked(),
-                              store.reserve_search, record, summary=row["summary"])
+                              getattr(engine.pool, "store", store).reserve_search, record, summary=row["summary"])
     async with engine.signal_changes:
         if blocker := blocked():
             record(f"Web details reply canceled: {blocker}.")

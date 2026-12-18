@@ -23,7 +23,7 @@ from .feeds import (
 SIDE = 16
 MAX_PIXELS = 4_500_000
 FORMATS = ("JPEG", "PNG", "GIF", "WEBP")
-MAX_VIDEO_BYTES = 16 * 1024 * 1024
+MAX_VIDEO_BYTES = 10_000_000
 
 
 def fingerprint(payload):
@@ -69,7 +69,7 @@ def own_nitter_clips(data, page):
     if body is None:
         return []
     urls = {}
-    for node in body.select(".attachments a.video-download[href], .attachments video[src], .attachments video source[src]",
+    for node in body.select(".attachments a[href*='.mp4'], .attachments a.video-download[href], .attachments video[src], .attachments video source[src]",
                             limit=12):
         quoted = node.find_parent(class_="quote")
         if quoted is not None or node.find_parent("blockquote") is not None:

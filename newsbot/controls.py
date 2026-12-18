@@ -295,6 +295,13 @@ def operational_command(engine, name, arg, source):
                       "Only unreviewed items expire. Includes paused time. Example: /queueage 30m")
     if name == "/queue":
         m = Message().line("📥 Article queue", "BOLD")
+        if getattr(engine,"global_pause",lambda:False)():
+            m.line("Global pause active")
+        scope, params = sql_scope(c)
+        last = store.one(f"SELECT published,discovered,sent_at FROM items WHERE {RECEIVED} AND {scope} ORDER BY sent_at DESC LIMIT 1",params)
+        if last and last["published"] and last["discovered"]:
+            m.line("Latest receipt · feed lag "+duration_label(max(0,last["discovered"]-last["published"]))+
+                   " · after intake "+duration_label(max(0,last["sent_at"]-last["discovered"])))
         for r in store.rows("SELECT status,COUNT(*) AS n FROM items WHERE status IN ('queued','outbox','sending','uncertain','preview') GROUP BY status"):
             m.line(f"• {r['status']}: {r['n']}")
         m.line("• Mode: " + c["mode"])

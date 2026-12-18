@@ -8,7 +8,7 @@ Python, SQLite, and systemd; its dashboard is private.
 
 1. Obtain the versioned installer and its matching `.sha256` from the trusted
    project source. Do not substitute GitHub's automatic source-code download.
-   For 1.1.6 (Swift), run `sha256sum -c signal-news-bot-1.1.6.tar.gz.sha256` in the
+   For 1.1.7 (Nexus), run `sha256sum -c signal-news-bot-1.1.7.tar.gz.sha256` in the
    download directory before extracting.
 2. On a fresh Debian 12+ x86_64 VPS, follow the install and registration
    instructions in the [installation guide](INSTALL.md). Register your own dedicated
@@ -31,5 +31,4 @@ Python, SQLite, and systemd; its dashboard is private.
   reviewed Markdown; keep personal notes and local Obsidian settings out of Git.
 - See the [changelog](CHANGELOG.md) and [verification record](VERIFICATION.md).
   Local tests do not prove live Signal delivery or hosted provider access.
-- Commands run only in the selected Signal group. Incoming DMs don't run
-  commands, and bot-to-bot communication isn't implemented.
+- See [Nexus](NEXUS.md) for group permissions and private administrator pairing.

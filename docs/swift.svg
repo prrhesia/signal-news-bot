@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 224" role="img" aria-labelledby="title desc">
-  <title id="title">Signal News Bot · Swift</title>
+  <title id="title">Signal News Bot · Nexus</title>
   <desc id="desc">Feed entries converge into a single outgoing paper bird.</desc>
   <defs>
     <linearGradient id="night" x2="1" y2="0.4">
@@ -12,9 +12,9 @@
   <rect width="960" height="224" rx="19" fill="url(#night)"/>
   <path fill="url(#dots)" d="M500 0h440q20 0 20 20v184q0 20-20 20H500z"/>
   <g font-family="system-ui,sans-serif">
-    <text x="46" y="54" font-size="14" font-weight="700" letter-spacing="3" fill="#76ead7">SWIFT  /  1.1.6</text>
+    <text x="46" y="54" font-size="14" font-weight="700" letter-spacing="3" fill="#76ead7">NEXUS  /  1.1.7</text>
     <text x="43" y="122" font-size="56" font-weight="750" letter-spacing="-2" fill="#f4faff">Signal News Bot</text>
-    <text x="46" y="170" fill="#b9d6eb" font-size="20">RSS and Atom briefings for your Signal group</text>
+    <text x="46" y="170" fill="#b9d6eb" font-size="20">RSS and Atom briefings for your Signal groups</text>
   </g>
   <g stroke="#67dccc" fill="none" stroke-width="2" stroke-linecap="round">
     <path d="M584 54h48c45 0 50 58 100 58M540 112h192M584 170h48c45 0 50-58 100-58"/>

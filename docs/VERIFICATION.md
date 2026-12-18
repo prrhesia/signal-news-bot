@@ -1,5 +1,13 @@
 # Release verification
 
+## 1.1.7 Nexus — December 18, 2026
+
+The Swift 1.1.6 installer matched the pre-edit source. A synthetic upgrade compared 17 predecessor tables, preserved the account marker, configuration, votes (+4 effect), edit target, active mute, queued item and usage. A send interrupted before restart became uncertain. Integrity passed. Test coverage includes group routing, isolated subscriptions, admin pairing and revocation, weighted contention, group backups and unchanged-body parsing.
+
+Development measurements used three sequential Swift/Nexus pairs on Python 3.13.17 with identical drivers and pinned dependencies. They predate the last unchanged-body shortcut and final moderation checks. Offsets 1/5/9 s gave 0.506/0.511/0.505 s and 0.205/0.220/0.208 s from intake to mock send. Median wait fell 58.9%. No publisher polling, hosted inference, scheduling contention or live delivery is included.
+
+200-feed median 8.22 → 8.40 s, 4,200 rows, 200 queued, no errors, about 52 MiB peak Python RSS. Editorial median 1.594 → 1.731 s, 60 items, two mock calls, 11,529 mean input bytes, about 58 MiB peak RSS. Ranges overlap. No demonstrated overall CPU or RAM improvement. The multi-profile tests verify one fetch for two concurrent identical subscriptions and independent decisions. Real feeds, client playback, account events, service footprint and provider performance require field observations.
+
 ## 1.1.6 Swift — 2026-12-12
 
 ### Swift vs. Tempo

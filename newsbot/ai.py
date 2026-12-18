@@ -298,6 +298,7 @@ class ModelPool:
         self._requesty_catalogs = {}
         self._inference = asyncio.Lock()
         self._failures = {}
+        self.scheduler = None
         self.batch_limit = None
 
     def candidates(self):
@@ -404,6 +405,10 @@ class ModelPool:
         replaced = bool(marked and marked != route_key(m))
         if replaced:
             state = {"until": 0, "error": "", "quota": "{}", "checked": 0}
+        if self.scheduler:
+            shared = self.store.model_state("@"+m["provider"])
+            if shared["until"] > state["until"]:
+                state.update(until=shared["until"],error=shared["error"])
         retired = (m["provider"] == "cloudflare" and m["model"] in CLOUDFLARE_RETIRED
                    or marked == route_key(m) and state["error"].startswith("HTTP 410"))
         return {**state, "retired": retired, "blocked": marked == route_key(m), "replaced": replaced,
@@ -414,7 +419,7 @@ class ModelPool:
         # Keep cooldowns per alias; a healthy fallback can still serve the queue.
         count = min(5, self._failures.get(name, 0) + 1)
         self._failures[name] = count
-        ceiling = min(900, 60 * 2 ** (count - 1))
+        ceiling = min(120, 15 * 2 ** (count - 1))
         return random.uniform(.75 * ceiling, ceiling)
 
     def record_failure(self, name, detail):
@@ -495,7 +500,8 @@ the update. Return only JSON: {"bullets":["🏦 — Short update.", ...]}, up to
                 continue
             state = self.route_state(m)
             if self.local_remaining(m) > 0 and not state["retired"] and not state["blocked"] and state["until"] <= time.time():
-                yield m, state
+                if not self.scheduler or self.scheduler.available(self.gid,m):
+                    yield m, state
 
     def expansion_ready(self):
         return not self._inference.locked() and next(self.ready_candidates(expansion=True), None) is not None
@@ -512,7 +518,16 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
 "sources":[1]} using only IDs of supporting snippets. No URLs or other prose.""",
                                         validate, 480, expansion=True))[1]
 
-    async def _complete(self, payload, system, validate, budget, length=None, size=0, recap=False, expansion=False):
+    async def _complete(self, *args, **kwargs):
+        if not self.scheduler:
+            return await self._request(*args, **kwargs)
+        await self.scheduler.enter(self.gid)
+        try:
+            return await self._request(*args, **kwargs)
+        finally:
+            self.scheduler.lock.release()
+
+    async def _request(self, payload, system, validate, budget, length=None, size=0, recap=False, expansion=False):
         deadline = time.monotonic() + (12 if expansion else 18 if recap else 50)
         attempts = 0
         serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -536,7 +551,12 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
             if remaining < 1:
                 break
             # Reserve attempts BEFORE the call, including errors. This is a conservative local cap.
-            self.store.count_usage(name, kind="expand" if expansion else "recap" if recap else "fallback" if attempts else "analysis")
+            kind = "expand" if expansion else "recap" if recap else "fallback" if attempts else "analysis"
+            if self.scheduler:
+                if not self.scheduler.reserve(self.gid, m, kind, size):
+                    continue
+            else:
+                self.store.count_usage(name, kind=kind)
             attempts += 1
             body = {"model": m["model"], "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": serialized}],
@@ -578,7 +598,10 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
                             detail += "; model or endpoint retired"
                         if r.status == 429:
                             detail += "; rate limit or shared free-model capacity; wait for cooldown (daily exhaustion not established)"
-                        self.store.set_model_state(name, max(time.time() + delay, quota_reset(quota)), detail, quota)
+                        until = max(time.time() + delay, quota_reset(quota))
+                        if self.scheduler and r.status in {429, 503}:
+                            self.scheduler.cool(m["provider"], until)
+                        self.store.set_model_state(name, until, detail, quota)
                         self.store.event("model", f"{name}: HTTP {r.status}; fallback/cooldown")
                         self.store.count_usage(name, request=False, kind="failed")
                         continue
@@ -611,6 +634,8 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
                     reported = isinstance(actual, str) and bool(re.fullmatch(r"[\w./:@+-]{1,150}", actual))
                     actual = actual if reported else m["model"]
                     quota["actual_model"] = actual
+                    if self.scheduler and quota_reset(quota)>time.time():
+                        self.scheduler.cool(m["provider"],quota_reset(quota))
                     self.store.set_model_state(name, until=quota_reset(quota), quota=quota)
                     self.last_success = {"alias": name, "provider": m["provider"], "actual_model": actual, "reported": reported}
                     self.store.event("model", f"{name}: response accepted; model {actual}" + ("" if reported else " (configured)"))

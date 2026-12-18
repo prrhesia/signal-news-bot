@@ -16,6 +16,8 @@ scripts/
   signal-cli-run            Release-specific Signal runtime launcher
 newsbot/
   __main__.py               CLI and async task supervision
+  nexus.py                  Profile lifecycle, event routing and private administration
+  scheduler.py              Shared RSS requests and provider budgets
   config.py                 Private atomic configuration and defaults
   store.py                  SQLite queries and additive schema migration
   feeds.py                  Public-only RSS/OPML, article media and direct-routing intake

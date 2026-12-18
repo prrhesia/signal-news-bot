@@ -28,7 +28,7 @@ class BackupTests(unittest.TestCase):
         (self.root / "current").symlink_to(self.release, target_is_directory=True)
         config = Config(self.data / "config.json")
         config.data["models"][0]["key"] = "test-secret-not-a-real-key"
-        config.update(focus="original", mode="live", paused=False)
+        config.update(focus="original", mode="live", paused=False, profiles={"G2":{"mode":"live","paused":False}})
         self.original_password = config.data["dashboard_password"]
         (self.data / "signal").mkdir()
         (self.data / "signal" / "state").write_text("synthetic account state")
@@ -84,6 +84,7 @@ printf '%s\n' "$SNAPSHOT"
         restored = json.loads((self.data / "config.json").read_text())
         self.assertEqual(restored["focus"], "original")
         self.assertTrue(restored["paused"])
+        self.assertEqual(restored["profiles"]["G2"], {"mode":"preview","paused":True})
         self.assertEqual(restored["mode"], "preview")
         self.assertEqual(restored["dashboard_password"], self.original_password)
         self.assertEqual(restored["models"][0]["key"], "test-secret-not-a-real-key")
