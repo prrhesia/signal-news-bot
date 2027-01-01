@@ -1,5 +1,16 @@
 ![Signal News Bot — Crimson, version 1.2.1](docs/swift.svg)
 
+[🔵 **Python** 60.1%](newsbot/) · [🩸 **Blood** 34.9%](blood/) · [🟠 **HTML** 2.9%](newsbot/templates/) · [🟢 **Shell** 2.1%](scripts/)
+
+<details>
+<summary>How the v1.2.1 language breakdown was counted</summary>
+
+GitHub’s [language registry](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml) doesn’t yet include Blood. This breakdown counts bytes in the [v1.2.1 source](https://github.com/prrhesia/signal-news-bot/tree/v1.2.1) across `.py`, `.blood`, `.html` and `.sh` files plus the two shell launchers, including tests and excluding compiled binaries.
+
+The 36 Blood files include the [story ranker](blood/crimson/) and the [native service](blood/service/) that helps parse feeds, select queued stories and check editorial decisions. The [Python host](newsbot/) handles networking, storage and the dashboard.
+
+</details>
+
 [**Download installer**](https://github.com/prrhesia/signal-news-bot/releases) ·
 [Fresh install](docs/INSTALL.md) · [Upgrade](docs/OPERATIONS.md#update-procedure) ·
 [Commands](docs/OPERATIONS.md#signal-commands) · [Release notes](docs/CHANGELOG.md)
