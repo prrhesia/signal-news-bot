@@ -1,0 +1,68 @@
+namespace editor
+
+@derive(std.Json)
+pub struct Decision {
+    pub id: i64
+    pub post: bool
+    pub on_focus: bool
+    pub excluded: bool
+    pub duplicate: bool
+    pub importance: i64
+    pub complex: bool
+    pub text: str
+    pub emoji_valid: bool
+    pub boilerplate: bool
+}
+
+@derive(std.Json)
+pub struct Validation {
+    pub expected: Vec<i64>
+    pub decisions: Vec<Decision>
+    pub length: str
+    pub source_links: bool
+}
+
+pub fn emoji_limit(complex: bool, importance: i64) -> u64 {
+    if complex && importance >= 90 { 4 } else { 3 }
+}
+
+priv fn valid_summary(text: str, words: u64, chars: u64) -> bool {
+    let count = 0u64
+    let tokens = 0u64
+    let space = true
+    for c in text.chars() {
+        if std.text.is_whitespace(c) || (c >= 28 && c <= 31) {
+            space = true
+            continue
+        }
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+        if space {
+            if tokens > 0 { count += 1 }
+            tokens += 1
+            space = false
+        }
+        count += 1
+        if count > chars || tokens > words { return false }
+    }
+    count >= 10 && !std.text.ascii_lower_str(text).contains("http")
+}
+
+pub fn validate_decisions(input: Validation) -> bool {
+    if input.expected.len() != input.decisions.len() || input.expected.len() > 64 { return false }
+    let (words, chars) = match input.length {
+        "short" => (28u64, 260u64)
+        "normal" => (85u64, 600u64)
+        "auto" | "detailed" => (180u64, 1200u64)
+        _ => return false
+    }
+    let seen: Vec<i64> = []
+    for d in input.decisions {
+        if !input.expected.contains(d.id) || seen.contains(d.id) { return false }
+        seen.push(d.id)
+        if d.importance < 0 || d.importance > 100 || !d.emoji_valid { return false }
+        if d.post && d.on_focus && !d.excluded && !d.duplicate {
+            if !valid_summary(d.text, words, chars) || (!input.source_links && d.boilerplate) { return false }
+        }
+    }
+    true
+}

@@ -1,0 +1,689 @@
+namespace intake
+
+pub const XML_NONE: u64 = std.u64.MAX
+
+pub struct XmlAttr {
+    pub name: str
+    pub local: str
+    pub value: str
+}
+
+pub struct XmlNode {
+    pub is_text: bool
+    pub name: str
+    pub local: str
+    pub prefix: str
+    pub text: str
+    pub xml_base: str
+    pub parent: u64
+    pub first_child: u64
+    pub last_child: u64
+    pub next_sibling: u64
+    pub attr_start: u64
+    pub attr_count: u64
+}
+
+pub struct XmlDoc {
+    pub root: u64
+    pub nodes: Vec<XmlNode>
+    pub attrs: Vec<XmlAttr>
+}
+
+priv fn xml_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn xml_is_valid_char_cp(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0A || cp == 0x0D
+        || (cp >= 0x20 && cp <= 0xD7FF)
+        || (cp >= 0xE000 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
+priv fn xml_is_name_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b == ':' || b >= 0x80
+}
+
+priv fn xml_is_name_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == ':' || b == '-' || b == '.' || b >= 0x80
+}
+
+priv fn xml_split_qname(name: str) -> (str, str) {
+    match (try std.text.split_once(name, ":")).ok() {
+        .Some(pair) => (pair.before, pair.after)
+        .None => ("", name.clone())
+    }
+}
+
+priv fn xml_skip_space(s: str, from: u64) -> u64 {
+    let len: u64 = s.len()
+    loop (i: u64 = from) {
+        if i >= len || !xml_is_space(s.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn xml_validate_chars(s: str) -> () fails { IntakeError } {
+    let len: u64 = s.len()
+    loop (i: u64 = 0) {
+        if i >= len {
+            break
+        }
+        let b: u8 = s.byte(i)
+        if b < 0x80 {
+            if b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+                fail IntakeError.MalformedXml
+            }
+            continue(i + 1)
+        }
+        let d = std.text.decode_char(s, i)
+        if !xml_is_valid_char_cp(d.c) {
+            fail IntakeError.MalformedXml
+        }
+        continue(i + d.len)
+    }
+}
+
+priv fn xml_decode_entity(s: str, amp_at: u64, mut out: std.bytes.Bytes, mut text_budget: u64, max_text: u64) -> u64 fails { IntakeError } {
+    let len: u64 = s.len()
+    let semi: u64 = loop (j: u64 = amp_at + 1) {
+        if j >= len || j - amp_at > 16 {
+            fail IntakeError.MalformedXml
+        }
+        let b: u8 = s.byte(j)
+        if b == ';' {
+            break j
+        }
+        if b == '<' || b == '&' || xml_is_space(b) {
+            fail IntakeError.MalformedXml
+        }
+        continue(j + 1)
+    }
+    let body_v: view str = s[amp_at + 1..semi]
+    let body: str = body_v.to_owned()
+    if body.is_empty() {
+        fail IntakeError.MalformedXml
+    }
+    let before: u64 = out.len()
+    if body.byte(0) == '#' {
+        if body.len() < 2 {
+            fail IntakeError.MalformedXml
+        }
+        let cp: u32 = if body.byte(1) == 'x' {
+            if body.len() < 3 || body.len() > 8 {
+                fail IntakeError.MalformedXml
+            }
+            let hex_v: view str = body[2..body.len()]
+            for hi in 0..hex_v.len() {
+                if !std.text.is_ascii_hexdigit(hex_v.byte(hi)) {
+                    fail IntakeError.MalformedXml
+                }
+            }
+            let val: u64 = std.num.parse_u64_radix(hex_v.to_owned(), 16) catch { _ => fail IntakeError.MalformedXml }
+            if val > 0x10FFFF {
+                fail IntakeError.MalformedXml
+            }
+            val.to_u32()
+        } else {
+            if body.len() > 8 {
+                fail IntakeError.MalformedXml
+            }
+            let dec_v: view str = body[1..body.len()]
+            let val: u64 = intake_parse_decimal_u64(dec_v.to_owned(), 7) ?? { fail IntakeError.MalformedXml }
+            if val > 0x10FFFF {
+                fail IntakeError.MalformedXml
+            }
+            val.to_u32()
+        }
+        if !xml_is_valid_char_cp(cp) {
+            fail IntakeError.MalformedXml
+        }
+        let tmp: std.text.Builder = std.text.Builder.with_capacity(4)
+        let _ = tmp.push_scalar(cp)
+        out.push_str(tmp.to_str())
+    } else {
+        match body {
+            "amp" => out.push_byte('&')
+            "lt" => out.push_byte('<')
+            "gt" => out.push_byte('>')
+            "quot" => out.push_byte('"')
+            "apos" => out.push_byte('\'')
+            _ => fail IntakeError.UnsafeXml
+        }
+    }
+    let added: u64 = out.len() - before
+    if added > max_text || text_budget > max_text - added {
+        fail IntakeError.TextLimit
+    }
+    text_budget += added
+    semi + 1
+}
+
+priv fn xml_check_pi_encoding(body: str) -> () fails { IntakeError } {
+    let len: u64 = body.len()
+    loop (i: u64 = 0) {
+        if i + 8 >= len {
+            break
+        }
+        if intake_starts_with_ci(body, i, "encoding") {
+            let prev_ok: bool = i == 0 || xml_is_space(body.byte(i - 1))
+            if !prev_ok {
+                continue(i + 1)
+            }
+            let after_key: u64 = xml_skip_space(body, i + 8)
+            if after_key >= len || body.byte(after_key) != '=' {
+                continue(i + 1)
+            }
+            let after_eq: u64 = xml_skip_space(body, after_key + 1)
+            if after_eq >= len {
+                fail IntakeError.MalformedXml
+            }
+            let quote: u8 = body.byte(after_eq)
+            if quote != '"' && quote != '\'' {
+                fail IntakeError.MalformedXml
+            }
+            let end_q: u64 = loop (j: u64 = after_eq + 1) {
+                if j >= len {
+                    fail IntakeError.MalformedXml
+                }
+                if body.byte(j) == quote {
+                    break j
+                }
+                continue(j + 1)
+            }
+            let enc_v: view str = body[after_eq + 1..end_q]
+            let enc: str = std.text.ascii_lower_str(enc_v.to_owned().trim())
+            if enc != "utf-8" && enc != "utf8" && enc != "us-ascii" && enc != "ascii" {
+                fail IntakeError.InvalidUtf8
+            }
+            break
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn xml_append_child(mut nodes: Vec<XmlNode>, parent_idx: u64, child_idx: u64) {
+    let prev_last: u64 = nodes[parent_idx].last_child
+    if prev_last == XML_NONE {
+        nodes[parent_idx].first_child = child_idx
+    } else {
+        nodes[prev_last].next_sibling = child_idx
+    }
+    nodes[parent_idx].last_child = child_idx
+}
+
+priv fn xml_parse_name(s: str, from: u64) -> (str, u64) fails { IntakeError } {
+    let len: u64 = s.len()
+    if from >= len || !xml_is_name_start(s.byte(from)) {
+        fail IntakeError.MalformedXml
+    }
+    let end: u64 = loop (i: u64 = from + 1) {
+        if i >= len || !xml_is_name_char(s.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+    let nv: view str = s[from..end]
+    (nv.to_owned(), end)
+}
+
+priv fn xml_parse_attr_value(s: str, from: u64, mut text_budget: u64, max_text: u64) -> (str, u64) fails { IntakeError } {
+    let len: u64 = s.len()
+    if from >= len {
+        fail IntakeError.MalformedXml
+    }
+    let quote: u8 = s.byte(from)
+    if quote != '"' && quote != '\'' {
+        fail IntakeError.MalformedXml
+    }
+    let out = std.bytes.Bytes.new()
+    let end_pos: u64 = loop (i: u64 = from + 1, seg_start: u64 = from + 1) {
+        if i >= len {
+            fail IntakeError.MalformedXml
+        }
+        let b: u8 = s.byte(i)
+        if b == quote {
+            let chunk_len: u64 = i - seg_start
+            if chunk_len > 0 {
+                if chunk_len > max_text || text_budget > max_text - chunk_len {
+                    fail IntakeError.TextLimit
+                }
+                let seg: view str = s[seg_start..i]
+                out.push_str(seg)
+                text_budget += chunk_len
+            }
+            break i + 1
+        }
+        if b == '<' {
+            fail IntakeError.MalformedXml
+        }
+        if b == '&' {
+            let chunk_len: u64 = i - seg_start
+            if chunk_len > 0 {
+                if chunk_len > max_text || text_budget > max_text - chunk_len {
+                    fail IntakeError.TextLimit
+                }
+                let seg: view str = s[seg_start..i]
+                out.push_str(seg)
+                text_budget += chunk_len
+            }
+            let next_i: u64 = xml_decode_entity(s, i, mut out, mut text_budget, max_text)?
+            continue(next_i, next_i)
+        }
+        continue(i + 1, seg_start)
+    }
+    let val: str = out.to_str() catch { std.Malformed { .. } => fail IntakeError.InvalidUtf8 }
+    (val, end_pos)
+}
+
+pub fn xml_parse(data: [u8], max_bytes: u64, options: ParseOptions) -> XmlDoc fails { IntakeError } {
+    if data.len() > max_bytes {
+        fail IntakeError.TooLarge
+    }
+    let body_bytes: [u8] = if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        data[3..data.len()]
+    } else {
+        data
+    }
+    let s: str = std.text.from_utf8_slice(body_bytes) catch { std.Malformed { .. } => fail IntakeError.InvalidUtf8 }
+    xml_validate_chars(s)?
+    let nodes: Vec<XmlNode> = []
+    let attrs: Vec<XmlAttr> = []
+    let stack: Vec<u64> = []
+    let root: u64 = XML_NONE
+    let text_budget: u64 = 0
+    let len: u64 = s.len()
+    let seen_prolog_token: bool = false
+    let closed_root: bool = false
+    loop (i: u64 = 0) {
+        if i >= len {
+            break
+        }
+        if s.byte(i) == '<' {
+            if i + 1 >= len {
+                fail IntakeError.MalformedXml
+            }
+            let next_b: u8 = s.byte(i + 1)
+            if next_b == '?' {
+                let is_xml_decl: bool = intake_starts_with_ci(s, i + 2, "xml")
+                    && (i + 5 < len && (xml_is_space(s.byte(i + 5)) || s.byte(i + 5) == '?'))
+                if is_xml_decl && seen_prolog_token {
+                    fail IntakeError.MalformedXml
+                }
+                let end_pi: u64 = (try std.text.find_from(s, "?>", i + 2)).ok() ?? { fail IntakeError.MalformedXml }
+                if is_xml_decl {
+                    let body_v: view str = s[i + 5..end_pi]
+                    xml_check_pi_encoding(body_v.to_owned())?
+                }
+                seen_prolog_token = true
+                continue(end_pi + 2)
+            }
+            if next_b == '!' {
+                if intake_starts_with_ci(s, i, "<!--") {
+                    let end_c: u64 = (try std.text.find_from(s, "-->", i + 4)).ok() ?? { fail IntakeError.MalformedXml }
+                    let comment_v: view str = s[i + 4..end_c]
+                    if comment_v.contains("--") {
+                        fail IntakeError.MalformedXml
+                    }
+                    seen_prolog_token = true
+                    continue(end_c + 3)
+                }
+                if std.text.matches_at(s, i, "<![CDATA[") {
+                    if stack.is_empty() {
+                        fail IntakeError.MalformedXml
+                    }
+                    if nodes.len() >= options.max_xml_nodes {
+                        fail IntakeError.NodeLimit
+                    }
+                    let end_cd: u64 = (try std.text.find_from(s, "]]>", i + 9)).ok() ?? { fail IntakeError.MalformedXml }
+                    let cdata_len: u64 = end_cd - (i + 9)
+                    if cdata_len > options.max_text_bytes || text_budget > options.max_text_bytes - cdata_len {
+                        fail IntakeError.TextLimit
+                    }
+                    text_budget += cdata_len
+                    let cdata_v: view str = s[i + 9..end_cd]
+                    let parent_idx: u64 = stack[stack.len() - 1]
+                    let idx: u64 = nodes.len()
+                    nodes.push(XmlNode {
+                        is_text: true
+                        name: ""
+                        local: ""
+                        prefix: ""
+                        text: cdata_v.to_owned()
+                        xml_base: ""
+                        parent: parent_idx
+                        first_child: XML_NONE
+                        last_child: XML_NONE
+                        next_sibling: XML_NONE
+                        attr_start: 0
+                        attr_count: 0
+                    })
+                    xml_append_child(mut nodes, parent_idx, idx)
+                    continue(end_cd + 3)
+                }
+                fail IntakeError.UnsafeXml
+            }
+            if next_b == '/' {
+                if stack.is_empty() {
+                    fail IntakeError.MalformedXml
+                }
+                let (close_name, after_name) = xml_parse_name(s, i + 2)?
+                let after_ws: u64 = xml_skip_space(s, after_name)
+                if after_ws >= len || s.byte(after_ws) != '>' {
+                    fail IntakeError.MalformedXml
+                }
+                let top_idx: u64 = stack[stack.len() - 1]
+                if nodes[top_idx].name != close_name {
+                    fail IntakeError.MalformedXml
+                }
+                stack.truncate(stack.len() - 1)
+                if stack.is_empty() {
+                    closed_root = true
+                }
+                continue(after_ws + 1)
+            }
+            if closed_root {
+                fail IntakeError.MalformedXml
+            }
+            if stack.len() >= options.max_xml_depth {
+                fail IntakeError.DepthLimit
+            }
+            if nodes.len() >= options.max_xml_nodes {
+                fail IntakeError.NodeLimit
+            }
+            let (tag_name, mut_pos) = xml_parse_name(s, i + 1)?
+            let attr_start: u64 = attrs.len()
+            let attr_count: u64 = 0
+            let xml_base_attr: str = ""
+            let self_closing: bool = false
+            let end_tag_pos: u64 = loop (p: u64 = mut_pos) {
+                let p2: u64 = xml_skip_space(s, p)
+                if p2 >= len {
+                    fail IntakeError.MalformedXml
+                }
+                let b: u8 = s.byte(p2)
+                if b == '>' {
+                    break p2 + 1
+                }
+                if b == '/' {
+                    if p2 + 1 >= len || s.byte(p2 + 1) != '>' {
+                        fail IntakeError.MalformedXml
+                    }
+                    self_closing = true
+                    break p2 + 2
+                }
+                if attr_count >= options.max_xml_attrs {
+                    fail IntakeError.AttributeLimit
+                }
+                let (aname, after_aname) = xml_parse_name(s, p2)?
+                let eq_pos: u64 = xml_skip_space(s, after_aname)
+                if eq_pos >= len || s.byte(eq_pos) != '=' {
+                    fail IntakeError.MalformedXml
+                }
+                let val_pos: u64 = xml_skip_space(s, eq_pos + 1)
+                let (aval, after_aval) = xml_parse_attr_value(s, val_pos, mut text_budget, options.max_text_bytes)?
+                for k in attr_start..attrs.len() {
+                    if attrs[k].name == aname {
+                        fail IntakeError.MalformedXml
+                    }
+                }
+                let (_, alocal) = xml_split_qname(aname)
+                if aname == "xml:base" {
+                    xml_base_attr = aval.clone()
+                }
+                attrs.push(XmlAttr {
+                    name: aname
+                    local: alocal
+                    value: aval
+                })
+                attr_count += 1
+                continue(after_aval)
+            }
+            let (prefix, local) = xml_split_qname(tag_name)
+            let parent_idx: u64 = if stack.is_empty() { XML_NONE } else { stack[stack.len() - 1] }
+            let idx: u64 = nodes.len()
+            nodes.push(XmlNode {
+                is_text: false
+                name: tag_name
+                local
+                prefix
+                text: ""
+                xml_base: xml_base_attr
+                parent: parent_idx
+                first_child: XML_NONE
+                last_child: XML_NONE
+                next_sibling: XML_NONE
+                attr_start
+                attr_count
+            })
+            if parent_idx == XML_NONE {
+                root = idx
+            } else {
+                xml_append_child(mut nodes, parent_idx, idx)
+            }
+            seen_prolog_token = true
+            if self_closing {
+                if stack.is_empty() {
+                    closed_root = true
+                }
+            } else {
+                stack.push(idx)
+            }
+            continue(end_tag_pos)
+        }
+        let next_lt: u64 = (try std.text.find_from(s, "<", i)).ok() ?? len
+        if stack.is_empty() {
+            for k in i..next_lt {
+                if !xml_is_space(s.byte(k)) {
+                    fail IntakeError.MalformedXml
+                }
+            }
+            continue(next_lt)
+        }
+        let out = std.bytes.Bytes.new()
+        loop (j: u64 = i, seg_start: u64 = i) {
+            if j >= next_lt {
+                let chunk_len: u64 = next_lt - seg_start
+                if chunk_len > 0 {
+                    if chunk_len > options.max_text_bytes || text_budget > options.max_text_bytes - chunk_len {
+                        fail IntakeError.TextLimit
+                    }
+                    let seg: view str = s[seg_start..next_lt]
+                    out.push_str(seg)
+                    text_budget += chunk_len
+                }
+                break
+            }
+            let b: u8 = s.byte(j)
+            if b == ']' && j + 2 < next_lt && s.byte(j + 1) == ']' && s.byte(j + 2) == '>' {
+                fail IntakeError.MalformedXml
+            }
+            if b == '&' {
+                let chunk_len: u64 = j - seg_start
+                if chunk_len > 0 {
+                    if chunk_len > options.max_text_bytes || text_budget > options.max_text_bytes - chunk_len {
+                        fail IntakeError.TextLimit
+                    }
+                    let seg: view str = s[seg_start..j]
+                    out.push_str(seg)
+                    text_budget += chunk_len
+                }
+                let next_j: u64 = xml_decode_entity(s, j, mut out, mut text_budget, options.max_text_bytes)?
+                continue(next_j, next_j)
+            }
+            continue(j + 1, seg_start)
+        }
+        if !out.is_empty() {
+            if nodes.len() >= options.max_xml_nodes {
+                fail IntakeError.NodeLimit
+            }
+            let txt: str = out.to_str() catch { std.Malformed { .. } => fail IntakeError.InvalidUtf8 }
+            let parent_idx: u64 = stack[stack.len() - 1]
+            let idx: u64 = nodes.len()
+            nodes.push(XmlNode {
+                is_text: true
+                name: ""
+                local: ""
+                prefix: ""
+                text: txt
+                xml_base: ""
+                parent: parent_idx
+                first_child: XML_NONE
+                last_child: XML_NONE
+                next_sibling: XML_NONE
+                attr_start: 0
+                attr_count: 0
+            })
+            xml_append_child(mut nodes, parent_idx, idx)
+        }
+        continue(next_lt)
+    }
+    if !stack.is_empty() || root == XML_NONE {
+        fail IntakeError.MalformedXml
+    }
+    XmlDoc { root, nodes, attrs }
+}
+
+pub fn xml_attr(doc: XmlDoc, node_idx: u64, name: str) -> Option<str> {
+    let n: view XmlNode = doc.nodes[node_idx]
+    let stop: u64 = n.attr_start + n.attr_count
+    for i in n.attr_start..stop {
+        if doc.attrs[i].name == name {
+            return .Some(doc.attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn xml_attr_ci(doc: XmlDoc, node_idx: u64, name: str) -> Option<str> {
+    let n: view XmlNode = doc.nodes[node_idx]
+    let stop: u64 = n.attr_start + n.attr_count
+    for i in n.attr_start..stop {
+        if std.text.eq_ignore_ascii_case(doc.attrs[i].name, name) {
+            return .Some(doc.attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn xml_first_child(doc: XmlDoc, node_idx: u64, local_name: str) -> Option<u64> {
+    loop (c: u64 = doc.nodes[node_idx].first_child) {
+        if c == XML_NONE {
+            break .None
+        }
+        if !doc.nodes[c].is_text && std.text.eq_ignore_ascii_case(doc.nodes[c].local, local_name) {
+            break .Some(c)
+        }
+        continue(doc.nodes[c].next_sibling)
+    }
+}
+
+pub fn xml_children(doc: XmlDoc, node_idx: u64, local_name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    loop (c: u64 = doc.nodes[node_idx].first_child) {
+        if c == XML_NONE {
+            break
+        }
+        if !doc.nodes[c].is_text && std.text.eq_ignore_ascii_case(doc.nodes[c].local, local_name) {
+            out.push(c)
+        }
+        continue(doc.nodes[c].next_sibling)
+    }
+    out
+}
+
+pub fn xml_first_child_qname(doc: XmlDoc, node_idx: u64, prefix: str, local_name: str) -> Option<u64> {
+    loop (c: u64 = doc.nodes[node_idx].first_child) {
+        if c == XML_NONE {
+            break .None
+        }
+        if !doc.nodes[c].is_text
+            && std.text.eq_ignore_ascii_case(doc.nodes[c].prefix, prefix)
+            && std.text.eq_ignore_ascii_case(doc.nodes[c].local, local_name) {
+            break .Some(c)
+        }
+        continue(doc.nodes[c].next_sibling)
+    }
+}
+
+pub fn xml_children_qname(doc: XmlDoc, node_idx: u64, prefix: str, local_name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    loop (c: u64 = doc.nodes[node_idx].first_child) {
+        if c == XML_NONE {
+            break
+        }
+        if !doc.nodes[c].is_text
+            && std.text.eq_ignore_ascii_case(doc.nodes[c].prefix, prefix)
+            && std.text.eq_ignore_ascii_case(doc.nodes[c].local, local_name) {
+            out.push(c)
+        }
+        continue(doc.nodes[c].next_sibling)
+    }
+    out
+}
+
+pub fn xml_collect_text(doc: XmlDoc, node_idx: u64, max_bytes: u64) -> str {
+    let out = std.text.Builder.new()
+    let stack: Vec<u64> = []
+    stack.push(doc.nodes[node_idx].first_child)
+    loop {
+        if stack.is_empty() || out.len() >= max_bytes {
+            break
+        }
+        let cur: u64 = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if cur == XML_NONE {
+            continue
+        }
+        let next_sib: u64 = doc.nodes[cur].next_sibling
+        if next_sib != XML_NONE {
+            stack.push(next_sib)
+        }
+        if doc.nodes[cur].is_text {
+            let txt: str = doc.nodes[cur].text.clone()
+            let avail: u64 = max_bytes - out.len()
+            if txt.len() <= avail {
+                out.push_str(txt)
+            } else {
+                let cut: u64 = txt.floor_char_boundary(avail)
+                let piece: view str = txt[0..cut]
+                out.push_str(piece)
+                break
+            }
+        } else if doc.nodes[cur].first_child != XML_NONE {
+            stack.push(doc.nodes[cur].first_child)
+        }
+    }
+    out.finish()
+}
+
+pub fn xml_effective_base(doc: XmlDoc, node_idx: u64, feed_base: str) -> Option<str> {
+    let chain: Vec<str> = []
+    loop (cur: u64 = node_idx, steps: u64 = 0) {
+        if cur == XML_NONE || steps >= 64 {
+            break
+        }
+        let b: str = doc.nodes[cur].xml_base.clone()
+        if !b.is_empty() {
+            chain.push(b)
+        }
+        continue(doc.nodes[cur].parent, steps + 1)
+    }
+    let current: str = feed_base.clone()
+    loop (i: u64 = chain.len()) {
+        if i == 0 {
+            break .Some(current)
+        }
+        let next_ref: str = chain[i - 1].clone()
+        let .Some(resolved) = resolve_url(current, next_ref) else {
+            break .None
+        }
+        if !is_public_url(resolved) || resolved.len() > DEFAULT_MAX_URL_BYTES {
+            break .None
+        }
+        current = resolved
+        continue(i - 1)
+    }
+}

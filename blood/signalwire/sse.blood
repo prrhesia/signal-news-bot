@@ -1,0 +1,769 @@
+namespace signalwire.sse
+
+pub const DEFAULT_MAX_SSE_EVENT_BYTES: u64 = 2000000
+pub const DEFAULT_MAX_SSE_DATA_LINES: u64 = 4096
+
+@derive(Eq, Show)
+pub struct SseEvent {
+    pub event_id: Option<str>
+    pub data: str
+}
+
+pub struct SseParser {
+    pub pending_line: std.bytes.Bytes
+    pub data_lines: Vec<str>
+    pub pending_event_id: Option<str>
+    pub last_event_id: Option<str>
+    pub connected: bool
+    pub saw_cr: bool
+    pub max_event_bytes: u64
+    pub max_data_lines: u64
+    pub buffered_data_bytes: u64
+    pub overflowed: bool
+}
+
+pub fn SseParser.new() -> SseParser {
+    SseParser.with_limits(DEFAULT_MAX_SSE_EVENT_BYTES, DEFAULT_MAX_SSE_DATA_LINES)
+}
+
+pub fn SseParser.with_max_bytes(max_event_bytes: u64) -> SseParser {
+    SseParser.with_limits(max_event_bytes, DEFAULT_MAX_SSE_DATA_LINES)
+}
+
+pub fn SseParser.with_limits(max_event_bytes: u64, max_data_lines: u64) -> SseParser {
+    SseParser {
+        pending_line: std.bytes.Bytes.new()
+        data_lines: Vec.new<str>()
+        pending_event_id: .None
+        last_event_id: .None
+        connected: false
+        saw_cr: false
+        max_event_bytes
+        max_data_lines
+        buffered_data_bytes: 0
+        overflowed: false
+    }
+}
+
+pub fn SseParser.last_event_header(p: SseParser) -> Option<str> {
+    match p.last_event_id {
+        .Some(id) if !id.is_empty() => .Some(id.clone())
+        _ => .None
+    }
+}
+
+pub fn SseParser.on_connect(mut p: SseParser) {
+    p.connected = true
+}
+
+pub fn SseParser.on_disconnect(mut p: SseParser) {
+    p.connected = false
+    p.pending_line.clear()
+    p.data_lines.clear()
+    p.pending_event_id = .None
+    p.saw_cr = false
+    p.buffered_data_bytes = 0
+    p.overflowed = false
+}
+
+priv fn reset_event_buffer(mut p: SseParser) {
+    p.data_lines.clear()
+    p.pending_event_id = .None
+    p.buffered_data_bytes = 0
+    p.overflowed = false
+}
+
+priv fn process_sse_line(mut p: SseParser, mut out: Vec<SseEvent>) {
+    if p.pending_line.is_empty() {
+        if !p.overflowed && !p.data_lines.is_empty() {
+            let payload = std.text.join(p.data_lines, "\n")
+            let event_id = p.pending_event_id.clone()
+            if event_id is .Some(id) {
+                if !id.is_empty() {
+                    p.last_event_id = .Some(id.clone())
+                }
+            }
+            out.push(SseEvent { event_id, data: payload })
+        }
+        reset_event_buffer(mut p)
+        return
+    }
+    if p.overflowed {
+        p.pending_line.clear()
+        return
+    }
+    if p.pending_line.byte(0) == 58u8 {
+        p.pending_line.clear()
+        return
+    }
+    let starts_data = p.pending_line.len() >= 5
+        && p.pending_line.byte(0) == 100u8
+        && p.pending_line.byte(1) == 97u8
+        && p.pending_line.byte(2) == 116u8
+        && p.pending_line.byte(3) == 97u8
+        && p.pending_line.byte(4) == 58u8
+    let starts_id = p.pending_line.len() >= 3
+        && p.pending_line.byte(0) == 105u8
+        && p.pending_line.byte(1) == 100u8
+        && p.pending_line.byte(2) == 58u8
+    if !starts_data && !starts_id {
+        p.pending_line.clear()
+        return
+    }
+    let line = p.pending_line.to_str() catch {
+        _ => {
+            p.pending_line.clear()
+            p.data_lines.clear()
+            p.overflowed = true
+            return
+        }
+    }
+    p.pending_line.clear()
+    if starts_id {
+        let id = line[3..line.len()].trim()
+        p.pending_event_id = if id.is_empty() { .None } else { .Some(id) }
+    } else if starts_data {
+        let value = line[5..line.len()].trim_start()
+        let extra = value.len() + 1
+        if p.data_lines.len() >= p.max_data_lines || extra > p.max_event_bytes || p.buffered_data_bytes > p.max_event_bytes - extra {
+            p.data_lines.clear()
+            p.overflowed = true
+        } else {
+            p.buffered_data_bytes += extra
+            p.data_lines.push(value)
+        }
+    }
+}
+
+pub fn SseParser.feed(mut p: SseParser, chunk: [u8]) -> Vec<SseEvent> {
+    let out = Vec.new<SseEvent>()
+    for b in chunk {
+        if p.saw_cr {
+            p.saw_cr = false
+            if b == 10u8 {
+                continue
+            }
+        }
+        if b == 13u8 {
+            p.saw_cr = true
+            process_sse_line(mut p, mut out)
+        } else if b == 10u8 {
+            process_sse_line(mut p, mut out)
+        } else if !p.overflowed {
+            if p.pending_line.len() >= p.max_event_bytes {
+                p.pending_line.clear()
+                p.data_lines.clear()
+                p.overflowed = true
+            } else {
+                p.pending_line.push_byte(b)
+            }
+        }
+    }
+    out
+}
+
+pub struct ReplayGuard {
+    pub seen: Map<str, i64>
+    pub max_entries: u64
+    pub retention_s: i64
+}
+
+pub fn ReplayGuard.new() -> ReplayGuard {
+    ReplayGuard.with_limits(
+        signalwire.scope.MAX_REPLAY_ENTRIES
+        signalwire.scope.REPLAY_RETENTION_SECONDS
+    )
+}
+
+pub fn ReplayGuard.with_limits(max_entries: u64, retention_s: i64) -> ReplayGuard {
+    ReplayGuard {
+        seen: Map.new<str, i64>()
+        max_entries
+        retention_s
+    }
+}
+
+pub fn ReplayGuard.len(g: ReplayGuard) -> u64 {
+    g.seen.len()
+}
+
+pub fn ReplayGuard.contains(g: ReplayGuard, id: str) -> bool {
+    g.seen.get_view_str(id) is .Some(_)
+}
+
+priv fn prune_older_than(mut g: ReplayGuard, now_s: i64, max_age_s: i64) {
+    let expired = Vec.new<str>()
+    g.seen.for_each { key, at =>
+        if now_s > at && now_s - at > max_age_s {
+            expired.push(key.clone())
+        }
+    }
+    for key in expired {
+        let _ = g.seen.remove(key)
+    }
+}
+
+pub fn ReplayGuard.prune(mut g: ReplayGuard, now_s: i64) {
+    prune_older_than(mut g, now_s, g.retention_s)
+}
+
+pub fn ReplayGuard.claim_with_event(mut g: ReplayGuard, id: str, now_s: i64, event_s: i64) -> bool {
+    if id.is_empty() {
+        return false
+    }
+    if g.contains(id) {
+        return false
+    }
+    if g.seen.len() >= g.max_entries {
+        prune_older_than(mut g, now_s, g.retention_s)
+    }
+    if g.seen.len() >= g.max_entries {
+        let full_window_s = (signalwire.scope.GROUP_COMMAND_WINDOW_MS / 1000) * 2
+        prune_older_than(mut g, now_s, full_window_s)
+    }
+    if g.seen.len() >= g.max_entries {
+        return false
+    }
+    let anchor_s = if event_s > now_s { event_s } else { now_s }
+    g.seen.insert(id.clone(), anchor_s)
+    true
+}
+
+pub fn ReplayGuard.claim(mut g: ReplayGuard, id: str, now_s: i64) -> bool {
+    g.claim_with_event(id, now_s, now_s)
+}
+
+@derive(Eq, Show)
+pub struct QuotePayload {
+    pub id_ms: Option<i64>
+    pub author: Option<str>
+    pub author_number: Option<str>
+    pub author_uuid: Option<str>
+    pub text: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ReactionPayload {
+    pub emoji: str
+    pub is_remove: Option<bool>
+    pub target_sent_timestamp_ms: Option<i64>
+    pub target_author: Option<str>
+    pub target_author_number: Option<str>
+    pub target_author_uuid: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum InboundEvent {
+    GroupCommand {
+        group_id: str
+        source: str
+        timestamp_ms: i64
+        replay_id: str
+        body: str
+        command: str
+        quote: Option<QuotePayload>
+    }
+    GroupReaction {
+        group_id: str
+        source: str
+        timestamp_ms: i64
+        replay_id: str
+        reaction: ReactionPayload
+    }
+    AdminPairAttempt {
+        source_uuid: str
+        timestamp_ms: i64
+        token: str
+    }
+    AdminCommand {
+        source_uuid: str
+        timestamp_ms: i64
+        replay_id: str
+        body: str
+        command: str
+        account: str
+        generation: u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DropReason {
+    MalformedJson
+    NonObject
+    AccountMismatch
+    MissingEnvelope
+    MissingDataMessage
+    SelfEcho
+    StaleOrFuture
+    InvalidSource
+    InvalidCommand
+    GroupDisabled
+    MembersDisabled
+    UnregisteredGroup
+    UnauthorizedAdmin
+    Maintenance
+    RateLimited
+    DuplicateReplay
+    PairInactive
+    PairExhausted
+    PairMismatch
+    Ignored
+}
+
+@derive(Eq, Show)
+pub enum RouteOutcome {
+    Accepted(InboundEvent)
+    Dropped(DropReason)
+}
+
+priv fn opt_str_field(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+priv fn opt_non_empty_str_field(node: std.json.DocNode, key: str) -> Option<str> {
+    match opt_str_field(node, key) {
+        .Some(v) if !v.is_empty() => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn parse_group_timestamp(node: std.json.DocNode) -> Option<i64> {
+    if node.is_number() {
+        signalwire.receipt.strict_json_i64(node)
+    } else if node.as_str() is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        let start: u64 = if trimmed.byte(0) == 45u8 { 1 } else { 0 }
+        if start >= trimmed.len() {
+            return .None
+        }
+        for i in start..trimmed.len() {
+            if !std.text.is_ascii_digit(trimmed.byte(i)) {
+                return .None
+            }
+        }
+        let parsed = std.num.parse_i64(trimmed) catch {
+            _ => return .None
+        }
+        .Some(parsed)
+    } else {
+        .None
+    }
+}
+
+priv fn abs_diff_ms(a: i64, b: i64) -> Option<u64> {
+    if a >= b {
+        if b < 0 && a > std.i64.MAX + b {
+            return .None
+        }
+        .Some((a - b).to_u64())
+    } else {
+        if a < 0 && b > std.i64.MAX + a {
+            return .None
+        }
+        .Some((b - a).to_u64())
+    }
+}
+
+priv fn within_window_ms(now_ms: i64, event_ms: i64, window_ms: i64) -> bool {
+    let .Some(diff) = abs_diff_ms(now_ms, event_ms) else { return false }
+    diff <= window_ms.to_u64()
+}
+
+priv fn command_verb(body: str) -> str {
+    let len = body.len()
+    let cut = loop (at: u64 = 0) {
+        if at >= len || body.byte(at) == 32u8 {
+            break at
+        }
+        continue(at + 1)
+    }
+    std.text.ascii_lower_str(body[0..cut].clone())
+}
+
+priv fn parse_quote(message: std.json.DocNode) -> Option<QuotePayload> {
+    let .Some(q) = message.get("quote") else { return .None }
+    if !q.is_object() {
+        return .None
+    }
+    let id_ms: Option<i64> = match q.get("id") {
+        .Some(n) => signalwire.receipt.strict_json_i64(n)
+        .None => .None
+    }
+    .Some(QuotePayload {
+        id_ms
+        author: opt_str_field(q, "author")
+        author_number: opt_str_field(q, "authorNumber")
+        author_uuid: opt_str_field(q, "authorUuid")
+        text: opt_str_field(q, "text")
+    })
+}
+
+priv fn parse_reaction(node: std.json.DocNode) -> ReactionPayload {
+    let emoji = opt_str_field(node, "emoji") ?? ""
+    let is_remove: Option<bool> = match node.get("isRemove") {
+        .Some(v) => v.as_bool()
+        .None => {
+            match node.get("remove") {
+                .Some(v) => v.as_bool()
+                .None => .None
+            }
+        }
+    }
+    let target_sent_timestamp_ms: Option<i64> = match node.get("targetSentTimestamp") {
+        .Some(v) => signalwire.receipt.strict_json_i64(v)
+        .None => .None
+    }
+    ReactionPayload {
+        emoji
+        is_remove
+        target_sent_timestamp_ms
+        target_author: opt_str_field(node, "targetAuthor")
+        target_author_number: opt_str_field(node, "targetAuthorNumber")
+        target_author_uuid: opt_str_field(node, "targetAuthorUuid")
+    }
+}
+
+priv fn parse_group_from_params(
+    params: std.json.DocNode
+    scope: signalwire.scope.SignalScope
+    accounts: signalwire.scope.AccountDirectory
+    topic_feedback: bool
+    story_mute: bool
+    require_account: bool
+    now_ms: i64
+    mut replay: ReplayGuard
+) -> RouteOutcome {
+    let current_account = accounts.current_account()
+    if !current_account.is_empty() {
+        match params.get("account") {
+            .Some(acct_node) => {
+                if acct_node.as_str() is .Some(incoming_account) {
+                    if !accounts.matches_account(incoming_account) {
+                        return .Dropped(.AccountMismatch)
+                    }
+                } else {
+                    return .Dropped(.AccountMismatch)
+                }
+            }
+            .None => {
+                if require_account {
+                    return .Dropped(.AccountMismatch)
+                }
+            }
+        }
+    }
+    let .Some(envelope) = params.get("envelope") else { return .Dropped(.MissingEnvelope) }
+    if !envelope.is_object() {
+        return .Dropped(.MissingEnvelope)
+    }
+    let .Some(message) = envelope.get("dataMessage") else { return .Dropped(.MissingDataMessage) }
+    if !message.is_object() {
+        return .Dropped(.MissingDataMessage)
+    }
+    let .Some(group_info) = message.get("groupInfo") else { return .Dropped(.Ignored) }
+    if !group_info.is_object() {
+        return .Dropped(.Ignored)
+    }
+    let .Some(group_id) = opt_non_empty_str_field(group_info, "groupId") else {
+        return .Dropped(.Ignored)
+    }
+    if group_id != scope.group_id {
+        return .Dropped(.Ignored)
+    }
+    let body = opt_str_field(message, "message") ?? ""
+    let reaction_node = message.get("reaction")
+    let has_reaction_obj = match reaction_node {
+        .Some(rn) => rn.is_object()
+        .None => false
+    }
+    let reaction_expand = match reaction_node {
+        .Some(rn) if rn.is_object() => {
+            match opt_str_field(rn, "emoji") {
+                .Some(emoji) => signalwire.formatting.is_expand_reaction(emoji)
+                .None => false
+            }
+        }
+        _ => false
+    }
+    let is_reaction = has_reaction_obj && (topic_feedback || story_mute || reaction_expand)
+    let is_command = body.starts_with("/")
+    if !is_reaction && !is_command {
+        return .Dropped(.Ignored)
+    }
+    if accounts.is_self_source(
+        opt_non_empty_str_field(envelope, "sourceNumber")
+        opt_non_empty_str_field(envelope, "sourceUuid")
+        opt_non_empty_str_field(envelope, "source")
+    ) {
+        return .Dropped(.SelfEcho)
+    }
+    let ts_node: Option<std.json.DocNode> = match envelope.get("timestamp") {
+        .Some(n) => .Some(n)
+        .None => message.get("timestamp")
+    }
+    let .Some(ts_raw) = ts_node else { return .Dropped(.StaleOrFuture) }
+    let .Some(timestamp_ms) = parse_group_timestamp(ts_raw) else { return .Dropped(.StaleOrFuture) }
+    if !within_window_ms(now_ms, timestamp_ms, signalwire.scope.GROUP_COMMAND_WINDOW_MS) {
+        return .Dropped(.StaleOrFuture)
+    }
+    let source = match opt_non_empty_str_field(envelope, "sourceUuid") {
+        .Some(v) => v
+        .None => {
+            match opt_non_empty_str_field(envelope, "sourceNumber") {
+                .Some(v) => v
+                .None => {
+                    match opt_non_empty_str_field(envelope, "source") {
+                        .Some(v) => v
+                        .None => return .Dropped(.InvalidSource)
+                    }
+                }
+            }
+        }
+    }
+    if source.len() > signalwire.scope.MAX_SOURCE_LEN {
+        return .Dropped(.InvalidSource)
+    }
+    let replay_suffix = if is_reaction { ":reaction" } else { "" }
+    let replay_id = "$group_id:$source:$timestamp_ms$replay_suffix"
+    if !replay.claim_with_event(replay_id.clone(), now_ms / 1000, timestamp_ms / 1000) {
+        return .Dropped(.DuplicateReplay)
+    }
+    if is_reaction {
+        let .Some(rn) = reaction_node else { return .Dropped(.Ignored) }
+        return .Accepted(.GroupReaction {
+            group_id
+            source
+            timestamp_ms
+            replay_id
+            reaction: parse_reaction(rn)
+        })
+    }
+    let clipped = signalwire.formatting.truncate_chars(body, signalwire.scope.MAX_COMMAND_CHARS)
+    let cmd = command_verb(clipped)
+    let quote: Option<QuotePayload> = if cmd == "/why" || cmd == "/expand" {
+        parse_quote(message)
+    } else {
+        .None
+    }
+    .Accepted(.GroupCommand {
+        group_id
+        source
+        timestamp_ms
+        replay_id
+        body: clipped
+        command: cmd
+        quote
+    })
+}
+
+pub fn parse_and_check_group_event(
+    json_text: str
+    scope: signalwire.scope.SignalScope
+    accounts: signalwire.scope.AccountDirectory
+    topic_feedback: bool
+    story_mute: bool
+    now_ms: i64
+    mut replay: ReplayGuard
+) -> RouteOutcome {
+    let doc = std.json.Doc.parse(json_text) catch {
+        _ => return .Dropped(.MalformedJson)
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Dropped(.NonObject)
+    }
+    let p_opt = root.get("params")
+    let stage1 = match p_opt {
+        .Some(n) if n.is_object() => n
+        _ => root
+    }
+    let r_opt = stage1.get("result")
+    let params = match r_opt {
+        .Some(r) if r.is_object() => r
+        _ => stage1
+    }
+    parse_group_from_params(params, scope, accounts, topic_feedback, story_mute, false, now_ms, mut replay)
+}
+
+pub fn parse_and_check_group_event_strict(
+    json_text: str
+    scope: signalwire.scope.SignalScope
+    accounts: signalwire.scope.AccountDirectory
+    topic_feedback: bool
+    story_mute: bool
+    now_ms: i64
+    mut replay: ReplayGuard
+) -> RouteOutcome {
+    let doc = std.json.Doc.parse(json_text) catch {
+        _ => return .Dropped(.MalformedJson)
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Dropped(.NonObject)
+    }
+    let p_opt = root.get("params")
+    let stage1 = match p_opt {
+        .Some(n) if n.is_object() => n
+        _ => root
+    }
+    let r_opt = stage1.get("result")
+    let params = match r_opt {
+        .Some(r) if r.is_object() => r
+        _ => stage1
+    }
+    parse_group_from_params(params, scope, accounts, topic_feedback, story_mute, true, now_ms, mut replay)
+}
+
+priv fn find_group_index(groups: [signalwire.scope.GroupRouteConfig], group_id: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].scope.group_id == group_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn route_hub_event(
+    json_text: str
+    groups: [signalwire.scope.GroupRouteConfig]
+    accounts: signalwire.scope.AccountDirectory
+    mut admin: signalwire.scope.AdminConfig
+    now_ms: i64
+    mut replay: ReplayGuard
+) -> RouteOutcome {
+    let doc = std.json.Doc.parse(json_text) catch {
+        _ => return .Dropped(.MalformedJson)
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Dropped(.NonObject)
+    }
+    let p_opt = root.get("params")
+    let stage1 = match p_opt {
+        .Some(n) if n.is_object() => n
+        _ => root
+    }
+    let r_opt = stage1.get("result")
+    let params = match r_opt {
+        .Some(r) if r.is_object() => r
+        _ => stage1
+    }
+    let .Some(envelope) = params.get("envelope") else { return .Dropped(.MissingEnvelope) }
+    if !envelope.is_object() {
+        return .Dropped(.MissingEnvelope)
+    }
+    let .Some(message) = envelope.get("dataMessage") else { return .Dropped(.MissingDataMessage) }
+    if !message.is_object() || message.len() == 0 {
+        return .Dropped(.MissingDataMessage)
+    }
+    let current_account = accounts.current_account()
+    if current_account.is_empty() {
+        return .Dropped(.AccountMismatch)
+    }
+    let .Some(acct_node) = params.get("account") else { return .Dropped(.AccountMismatch) }
+    let .Some(incoming_account) = acct_node.as_str() else { return .Dropped(.AccountMismatch) }
+    if !accounts.matches_account(incoming_account) {
+        return .Dropped(.AccountMismatch)
+    }
+    if message.get("groupInfo") is .Some(group_info) {
+        if !group_info.is_object() {
+            return .Dropped(.Ignored)
+        }
+        let .Some(group_id) = opt_non_empty_str_field(group_info, "groupId") else {
+            return .Dropped(.UnregisteredGroup)
+        }
+        let .Some(idx) = find_group_index(groups, group_id) else {
+            return .Dropped(.UnregisteredGroup)
+        }
+        let group = groups[idx]
+        if group.is_disabled() {
+            return .Dropped(.GroupDisabled)
+        }
+        if group.maintenance {
+            return .Dropped(.Maintenance)
+        }
+        let has_message = match opt_str_field(message, "message") {
+            .Some(s) => !s.is_empty()
+            .None => false
+        }
+        let has_reaction = match message.get("reaction") {
+            .Some(r) => r.is_object() && r.len() > 0
+            .None => false
+        }
+        if !group.members_enabled {
+            if has_message {
+                return .Dropped(.MembersDisabled)
+            }
+            if !has_reaction {
+                return .Dropped(.MembersDisabled)
+            }
+        }
+        return parse_group_from_params(
+            params
+            group.scope
+            accounts
+            group.topic_feedback
+            group.story_mute
+            true
+            now_ms
+            mut replay
+        )
+    }
+    let .Some(body) = opt_str_field(message, "message") else { return .Dropped(.InvalidCommand) }
+    if !body.starts_with("/") || std.text.char_count(body) > signalwire.scope.MAX_COMMAND_CHARS {
+        return .Dropped(.InvalidCommand)
+    }
+    let .Some(raw_uuid) = opt_str_field(envelope, "sourceUuid") else { return .Dropped(.InvalidSource) }
+    let .Some(source_uuid) = signalwire.scope.normalize_uuid(raw_uuid) else { return .Dropped(.InvalidSource) }
+    let .Some(ts_node) = envelope.get("timestamp") else { return .Dropped(.StaleOrFuture) }
+    let .Some(timestamp_ms) = signalwire.receipt.strict_json_i64(ts_node) else { return .Dropped(.StaleOrFuture) }
+    if !within_window_ms(now_ms, timestamp_ms, signalwire.scope.DM_COMMAND_WINDOW_MS) {
+        return .Dropped(.StaleOrFuture)
+    }
+    if accounts.is_self_source(.None, .Some(source_uuid.clone()), .None) {
+        return .Dropped(.SelfEcho)
+    }
+    if admin.maintenance {
+        return .Dropped(.Maintenance)
+    }
+    if body.starts_with("/pair ") {
+        let token = body[6..body.len()].clone()
+        let .Some(pair) = admin.pair.clone() else { return .Dropped(.PairInactive) }
+        let res = pair.try_pair(token.clone(), source_uuid.clone(), now_ms)
+        admin.pair = .Some(pair)
+        return match res {
+            .Matched => .Accepted(.AdminPairAttempt { source_uuid, timestamp_ms, token })
+            .Inactive => .Dropped(.PairInactive)
+            .Exhausted => .Dropped(.PairExhausted)
+            .Mismatch => .Dropped(.PairMismatch)
+        }
+    }
+    if !admin.is_authorized(source_uuid) {
+        return .Dropped(.UnauthorizedAdmin)
+    }
+    if admin.last_dm_ms is .Some(prev_ms) {
+        if now_ms >= prev_ms && now_ms - prev_ms < signalwire.scope.DM_RATE_LIMIT_MS {
+            return .Dropped(.RateLimited)
+        }
+    }
+    let replay_id = "dm:$source_uuid:$timestamp_ms"
+    if !replay.claim_with_event(replay_id.clone(), now_ms / 1000, timestamp_ms / 1000) {
+        return .Dropped(.DuplicateReplay)
+    }
+    admin.last_dm_ms = .Some(now_ms)
+    .Accepted(.AdminCommand {
+        source_uuid
+        timestamp_ms
+        replay_id
+        body
+        command: command_verb(body)
+        account: current_account
+        generation: admin.generation
+    })
+}

@@ -354,7 +354,7 @@ class Hub:
             name = action.split()[0].lower()
             if (
                 name
-                in "status queue queueage pause resume mode focus exclude feeds feed images videos limit length footer threshold summary storymute feedback model fallback refresh errors".split()
+                in "status queue queueage pause resume mode focus exclude feeds feed images videos limit length footer threshold summary storymute feedback model fallback refresh watch errors".split()
                 and not e.disabled()
             ):
                 if not confirmed and " ".join(action.lower().split()) in ("mode live", "feed confirm"):

@@ -1,0 +1,1 @@
+Package { name: "service", entry: "service.main", deps: [Dep { name: "planning" }, Dep { name: "commands" }, Dep { name: "editor" }, Dep { name: "signalwire" }, Dep { name: "intake" }] }

@@ -1,0 +1,1001 @@
+namespace intake
+
+priv struct HtmlAttr {
+    name: str
+    value: str
+}
+
+priv struct HtmlFrame {
+    tag: str
+    in_quote: bool
+    in_video: bool
+    in_main_tweet: bool
+    in_tweet_body: bool
+    in_attachments: bool
+    gallery_id: u64
+    anchor_idx: u64
+    skip_text: bool
+}
+
+priv struct HtmlAnchor {
+    href: str
+    text: str
+    in_quote: bool
+}
+
+priv struct HtmlImg {
+    src: str
+    length_str: str
+    width_str: str
+    height_str: str
+    in_quote: bool
+    in_video: bool
+    gallery_id: u64
+    anchor_idx: u64
+}
+
+priv struct HtmlPhotoKeep {
+    url: str
+    canonical: str
+    is_nitter_photo: bool
+    gallery_id: u64
+}
+
+priv const HTML_NONE: u64 = std.u64.MAX
+
+priv fn html_is_void_tag(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
+        | "link" | "meta" | "param" | "source" | "track" | "wbr" => true
+        _ => false
+    }
+}
+
+priv fn html_is_block_tag(tag: str) -> bool {
+    match tag {
+        "p" | "br" | "div" | "li" | "ul" | "ol" | "tr" | "td" | "th"
+        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+        | "article" | "section" | "aside" | "figure" | "figcaption"
+        | "pre" | "hr" | "header" | "footer" | "main" => true
+        _ => false
+    }
+}
+
+priv fn html_decode_named_entity(name: str) -> Option<u32> {
+    match name {
+        "amp" => .Some(0x26)
+        "lt" => .Some(0x3C)
+        "gt" => .Some(0x3E)
+        "quot" => .Some(0x22)
+        "apos" => .Some(0x27)
+        "nbsp" => .Some(0x20)
+        "ndash" => .Some(0x2013)
+        "mdash" => .Some(0x2014)
+        "lsquo" => .Some(0x2018)
+        "rsquo" => .Some(0x2019)
+        "ldquo" => .Some(0x201C)
+        "rdquo" => .Some(0x201D)
+        "hellip" => .Some(0x2026)
+        "copy" => .Some(0xA9)
+        "reg" => .Some(0xAE)
+        "trade" => .Some(0x2122)
+        "middot" => .Some(0xB7)
+        "bull" => .Some(0x2022)
+        _ => .None
+    }
+}
+
+priv fn html_decode_entity(s: str, amp_at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let len: u64 = s.len()
+    let semi: Option<u64> = loop (j: u64 = amp_at + 1) {
+        if j >= len || j - amp_at > 12 {
+            break .None
+        }
+        let b: u8 = s.byte(j)
+        if b == ';' {
+            break .Some(j)
+        }
+        if !std.text.is_ascii_alnum(b) && b != '#' {
+            break .None
+        }
+        continue(j + 1)
+    }
+    let .Some(end_semi) = semi else {
+        out.push_byte('&')
+        return amp_at + 1
+    }
+    let body_v: view str = s[amp_at + 1..end_semi]
+    let body: str = body_v.to_owned()
+    if body.is_empty() {
+        out.push_byte('&')
+        return amp_at + 1
+    }
+    if body.byte(0) == '#' {
+        let cp_opt: Option<u32> = if body.len() >= 3 && (body.byte(1) == 'x' || body.byte(1) == 'X') {
+            let hv: view str = body[2..body.len()]
+            match (try std.num.parse_u64_radix(hv.to_owned(), 16)).ok() {
+                .Some(v) if v > 0 && v <= 0x10FFFF && !(v >= 0xD800 && v <= 0xDFFF) => .Some(v.to_u32())
+                _ => .None
+            }
+        } else if body.len() >= 2 {
+            let dv: view str = body[1..body.len()]
+            match intake_parse_decimal_u64(dv.to_owned(), 7) {
+                .Some(v) if v > 0 && v <= 0x10FFFF && !(v >= 0xD800 && v <= 0xDFFF) => .Some(v.to_u32())
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        match cp_opt {
+            .Some(cp) => {
+                let tmp = std.text.Builder.with_capacity(4)
+                let _ = tmp.push_scalar(cp)
+                out.push_str(tmp.to_str())
+                return end_semi + 1
+            }
+            .None => {
+                out.push_byte('&')
+                return amp_at + 1
+            }
+        }
+    }
+    match html_decode_named_entity(body) {
+        .Some(cp) => {
+            let tmp = std.text.Builder.with_capacity(4)
+            let _ = tmp.push_scalar(cp)
+            out.push_str(tmp.to_str())
+            end_semi + 1
+        }
+        .None => {
+            let lower: str = std.text.ascii_lower_str(body)
+            match html_decode_named_entity(lower) {
+                .Some(cp) => {
+                    let tmp = std.text.Builder.with_capacity(4)
+                    let _ = tmp.push_scalar(cp)
+                    out.push_str(tmp.to_str())
+                    end_semi + 1
+                }
+                .None => {
+                    out.push_byte('&')
+                    amp_at + 1
+                }
+            }
+        }
+    }
+}
+
+priv fn html_decode_text_chunk(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let len: u64 = s.len()
+    loop (i: u64 = 0) {
+        if i >= len {
+            break
+        }
+        if s.byte(i) == '&' {
+            continue(html_decode_entity(s, i, mut out))
+        }
+        let d = std.text.decode_char(s, i)
+        let piece: view str = s[i..i + d.len]
+        out.push_str(piece)
+        continue(i + d.len)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn html_is_tag_name_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == ':'
+}
+
+priv fn html_parse_attrs(s: str, from: u64, max_attrs: u64) -> (Vec<HtmlAttr>, bool, u64) {
+    let len: u64 = s.len()
+    let attrs: Vec<HtmlAttr> = []
+    let self_closing: bool = false
+    let end_pos: u64 = loop (i: u64 = from) {
+        let p: u64 = loop (j: u64 = i) {
+            if j >= len || !intake_is_space_byte(s.byte(j)) {
+                break j
+            }
+            continue(j + 1)
+        }
+        if p >= len {
+            break len
+        }
+        let b: u8 = s.byte(p)
+        if b == '>' {
+            break p + 1
+        }
+        if b == '/' && p + 1 < len && s.byte(p + 1) == '>' {
+            self_closing = true
+            break p + 2
+        }
+        let name_end: u64 = loop (j: u64 = p) {
+            if j >= len {
+                break j
+            }
+            let c: u8 = s.byte(j)
+            if intake_is_space_byte(c) || c == '=' || c == '>' || c == '/' {
+                break j
+            }
+            continue(j + 1)
+        }
+        if name_end == p {
+            continue(p + 1)
+        }
+        let name_v: view str = s[p..name_end]
+        let name: str = std.text.ascii_lower_str(name_v.to_owned())
+        let after_name: u64 = loop (j: u64 = name_end) {
+            if j >= len || !intake_is_space_byte(s.byte(j)) {
+                break j
+            }
+            continue(j + 1)
+        }
+        let (val, next_i) = if after_name < len && s.byte(after_name) == '=' {
+            let vstart: u64 = loop (j: u64 = after_name + 1) {
+                if j >= len || !intake_is_space_byte(s.byte(j)) {
+                    break j
+                }
+                continue(j + 1)
+            }
+            if vstart >= len {
+                ("", len)
+            } else {
+                let q: u8 = s.byte(vstart)
+                if q == '"' || q == '\'' {
+                    let vend: u64 = loop (j: u64 = vstart + 1) {
+                        if j >= len || s.byte(j) == q {
+                            break j
+                        }
+                        continue(j + 1)
+                    }
+                    let vv: view str = s[vstart + 1..vend]
+                    let npos: u64 = if vend < len { vend + 1 } else { len }
+                    (html_decode_text_chunk(vv.to_owned()), npos)
+                } else {
+                    let vend: u64 = loop (j: u64 = vstart) {
+                        if j >= len || intake_is_space_byte(s.byte(j)) || s.byte(j) == '>' {
+                            break j
+                        }
+                        continue(j + 1)
+                    }
+                    let vv: view str = s[vstart..vend]
+                    (html_decode_text_chunk(vv.to_owned()), vend)
+                }
+            }
+        } else {
+            ("", after_name)
+        }
+        if attrs.len() < max_attrs {
+            attrs.push(HtmlAttr { name, value: val })
+        }
+        continue(next_i)
+    }
+    (attrs, self_closing, end_pos)
+}
+
+priv fn html_attr(attrs: Vec<HtmlAttr>, name: str) -> str {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            return attrs[i].value.clone()
+        }
+    }
+    ""
+}
+
+priv fn html_has_attr(attrs: Vec<HtmlAttr>, name: str) -> bool {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn html_slice_bounded(raw: str, max_bytes: u64) -> str {
+    if raw.len() <= max_bytes {
+        return raw.clone()
+    }
+    let cut: u64 = raw.floor_char_boundary(max_bytes)
+    let v: view str = raw[0..cut]
+    v.to_owned()
+}
+
+pub fn plain_text(raw: str, limit_chars: u64, max_bytes: u64 = DEFAULT_MAX_SNIPPET_BYTES) -> str {
+    let clipped: str = html_slice_bounded(raw, max_bytes)
+    if !clipped.contains("<") && !clipped.contains("&") {
+        return intake_collapse_ascii_space(clipped, limit_chars)
+    }
+    let out = std.bytes.Bytes.with_capacity(if clipped.len() < limit_chars * 4 { clipped.len() } else { limit_chars * 4 })
+    let len: u64 = clipped.len()
+    let skip_tag: str = ""
+    loop (i: u64 = 0) {
+        if i >= len {
+            break
+        }
+        if clipped.byte(i) == '<' {
+            if intake_starts_with_ci(clipped, i, "<!--") {
+                let end_c: u64 = (try std.text.find_from(clipped, "-->", i + 4)).ok() ?? len
+                let next_i: u64 = if end_c + 3 <= len { end_c + 3 } else { len }
+                continue(next_i)
+            }
+            if i + 1 < len && clipped.byte(i + 1) == '/' {
+                let name_end: u64 = loop (j: u64 = i + 2) {
+                    if j >= len || !html_is_tag_name_char(clipped.byte(j)) {
+                        break j
+                    }
+                    continue(j + 1)
+                }
+                let tv: view str = clipped[i + 2..name_end]
+                let tag: str = std.text.ascii_lower_str(tv.to_owned())
+                let gt: u64 = (try std.text.find_from(clipped, ">", name_end)).ok() ?? len
+                if !skip_tag.is_empty() && tag == skip_tag {
+                    skip_tag = ""
+                } else if skip_tag.is_empty() && html_is_block_tag(tag) {
+                    out.push_byte(' ')
+                }
+                let next_i: u64 = if gt < len { gt + 1 } else { len }
+                continue(next_i)
+            }
+            if i + 1 < len && (std.text.is_ascii_alpha(clipped.byte(i + 1)) || clipped.byte(i + 1) == '!' || clipped.byte(i + 1) == '?') {
+                let name_end: u64 = loop (j: u64 = i + 1) {
+                    if j >= len || !html_is_tag_name_char(clipped.byte(j)) {
+                        break j
+                    }
+                    continue(j + 1)
+                }
+                let tv: view str = clipped[i + 1..name_end]
+                let tag: str = std.text.ascii_lower_str(tv.to_owned())
+                let (_, self_closing, next_i) = html_parse_attrs(clipped, name_end, 16)
+                if skip_tag.is_empty() {
+                    if !self_closing && (tag == "script" || tag == "style") {
+                        skip_tag = tag
+                    } else if html_is_block_tag(tag) {
+                        out.push_byte(' ')
+                    }
+                }
+                continue(next_i)
+            }
+            if skip_tag.is_empty() {
+                out.push_byte('<')
+            }
+            continue(i + 1)
+        }
+        if !skip_tag.is_empty() {
+            continue(i + 1)
+        }
+        if clipped.byte(i) == '&' {
+            continue(html_decode_entity(clipped, i, mut out))
+        }
+        let d = std.text.decode_char(clipped, i)
+        let piece: view str = clipped[i..i + d.len]
+        out.push_str(piece)
+        continue(i + d.len)
+    }
+    let decoded: str = std.text.from_utf8_lossy(out)
+    intake_collapse_ascii_space(decoded, limit_chars)
+}
+
+priv fn html_is_generic_segment(seg: str) -> bool {
+    match seg {
+        "logo" | "avatar" | "icon" | "favicon" | "pixel" | "spacer" | "placeholder" | "tracking" => true
+        _ => false
+    }
+}
+
+pub fn is_generic_image_path(path: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(path)
+    let len: u64 = lower.len()
+    loop (i: u64 = 0) {
+        let start: u64 = loop (j: u64 = i) {
+            if j >= len {
+                break j
+            }
+            let b: u8 = lower.byte(j)
+            if b != '/' && b != '_' && b != '.' && b != '-' {
+                break j
+            }
+            continue(j + 1)
+        }
+        if start >= len {
+            break false
+        }
+        let end: u64 = loop (j: u64 = start) {
+            if j >= len {
+                break j
+            }
+            let b: u8 = lower.byte(j)
+            if b == '/' || b == '_' || b == '.' || b == '-' {
+                break j
+            }
+            continue(j + 1)
+        }
+        let sv: view str = lower[start..end]
+        if html_is_generic_segment(sv.to_owned()) {
+            break true
+        }
+        continue(end)
+    }
+}
+
+priv fn html_is_nitter_video_thumb(s: str) -> bool {
+    intake_contains_ci(s, "ext_tw_video_thumb")
+        || intake_contains_ci(s, "amplify_video_thumb")
+        || intake_contains_ci(s, "tweet_video_thumb")
+}
+
+priv fn html_is_nitter_short_thumb(s: str) -> bool {
+    html_is_nitter_video_thumb(s)
+}
+
+priv fn html_check_length_limit(raw_size: str, max_bytes: u64) -> bool {
+    let trimmed: str = raw_size.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let all_digits: bool = url_is_all_digits(trimmed)
+    if !all_digits {
+        return true
+    }
+    if trimmed.len() > 10 {
+        return false
+    }
+    match intake_parse_decimal_u64(trimmed, 10) {
+        .Some(v) => v <= max_bytes
+        .None => false
+    }
+}
+
+priv fn html_check_min_dim(raw_dim: str, min_dim: u64) -> bool {
+    let trimmed: str = raw_dim.trim()
+    if trimmed.is_empty() || trimmed.len() > 5 || !url_is_all_digits(trimmed) {
+        return true
+    }
+    match intake_parse_decimal_u64(trimmed, 5) {
+        .Some(v) => v >= min_dim
+        .None => true
+    }
+}
+
+pub fn validate_image_candidate(cand: ImageAttrs, max_bytes: u64) -> Result<str, MediaReject> {
+    if !html_check_length_limit(cand.size, max_bytes) {
+        return .Err(.Oversize)
+    }
+    let trimmed: str = cand.url.trim()
+    if trimmed.is_empty() {
+        return .Err(.InvalidUrl)
+    }
+    let .Some(resolved) = resolve_url(cand.base_url, trimmed) else {
+        return .Err(.InvalidUrl)
+    }
+    if resolved == cand.base_url {
+        return .Err(.InvalidUrl)
+    }
+    if resolved.len() > DEFAULT_MAX_URL_BYTES {
+        return .Err(.Oversize)
+    }
+    if !is_public_url(resolved) {
+        return .Err(.UnsafeUrl)
+    }
+    if is_generic_image_path(url_path_of(resolved)) {
+        return .Err(.GenericPath)
+    }
+    if !html_check_min_dim(cand.height, DEFAULT_MIN_IMAGE_DIM) || !html_check_min_dim(cand.width, DEFAULT_MIN_IMAGE_DIM) {
+        return .Err(.SmallDimension)
+    }
+    .Ok(resolved)
+}
+
+pub fn is_valid_image_mime(raw_mime: str) -> bool {
+    let base: str = match (try std.text.split_once(raw_mime, ";")).ok() {
+        .Some(pair) => std.text.ascii_lower_str(pair.before.trim())
+        .None => std.text.ascii_lower_str(raw_mime.trim())
+    }
+    base == "image/jpeg" || base == "image/png" || base == "image/gif" || base == "image/webp"
+}
+
+pub fn safe_video_url(value: str, base_url: str, declared: bool) -> Option<str> {
+    let trimmed: str = value.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let .Some(resolved) = resolve_url(base_url, trimmed) else {
+        return .None
+    }
+    if !is_signalled_feed_url(resolved) || resolved == base_url {
+        return .None
+    }
+    let lower_path: str = std.text.ascii_lower_str(url_path_of(resolved))
+    if declared || lower_path.ends_with(".mp4") {
+        .Some(resolved)
+    } else {
+        .None
+    }
+}
+
+pub fn video_source_url(value: str, base_url: str, content_type: str) -> Option<str> {
+    let mime: str = match (try std.text.split_once(content_type, ";")).ok() {
+        .Some(pair) => std.text.ascii_lower_str(pair.before.trim())
+        .None => std.text.ascii_lower_str(content_type.trim())
+    }
+    let declared: bool = mime == "video/mp4" || mime == "application/mp4"
+    if !mime.is_empty() && !declared && mime != "application/octet-stream" && mime != "video/*" {
+        return .None
+    }
+    safe_video_url(value, base_url, declared)
+}
+
+priv fn html_is_stream_or_webm(value: str) -> bool {
+    let path_part: str = match (try std.text.split_once(value, "?")).ok() {
+        .Some(pair) => std.text.ascii_lower_str(pair.before)
+        .None => std.text.ascii_lower_str(value)
+    }
+    path_part.ends_with(".m3u8") || path_part.ends_with(".mpd") || path_part.ends_with(".webm")
+}
+
+priv fn html_push_unique_url(mut list: Vec<str>, mut keys: Vec<str>, move key: str, move url: str) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return false
+        }
+    }
+    keys.push(move key)
+    list.push(move url)
+    true
+}
+
+priv fn html_contains_str(list: Vec<str>, needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn html_is_nitter_photo_url(candidate: str, item_url: str) -> bool {
+    if !is_same_host(candidate, item_url) {
+        return false
+    }
+    url_path_of(candidate).starts_with("/pic/")
+}
+
+priv fn html_is_nitter_video_label(anchor_text: str) -> bool {
+    let norm: str = std.text.ascii_lower_str(intake_collapse_ascii_space(anchor_text, 64))
+    norm == "video" || norm == "watch video" || norm == "▶"
+}
+
+priv fn html_is_nitter_img_video_label(anchor_text: str) -> bool {
+    let norm: str = std.text.ascii_lower_str(intake_collapse_ascii_space(anchor_text, 64))
+    norm == "video"
+}
+
+priv fn html_pop_matching_frame(mut frames: Vec<HtmlFrame>, tag: str) {
+    let match_idx: Option<u64> = loop (i: u64 = frames.len()) {
+        if i == 0 {
+            break .None
+        }
+        if frames[i - 1].tag == tag {
+            break .Some(i - 1)
+        }
+        continue(i - 1)
+    }
+    if match_idx is .Some(idx) {
+        frames.truncate(idx)
+    }
+}
+
+pub fn extract_inline_media(raw: str, item_url: str, base_url: str, options: ParseOptions) -> InlineMedia {
+    let clipped: str = html_slice_bounded(raw, options.max_snippet_bytes)
+    let looks_nitter: bool = is_same_host_nitter_status(item_url, base_url) is .Some(_)
+    let frames: Vec<HtmlFrame> = []
+    let anchors: Vec<HtmlAnchor> = []
+    let imgs: Vec<HtmlImg> = []
+    let video_urls: Vec<str> = []
+    let video_keys: Vec<str> = []
+    let posters: Vec<str> = []
+    let rejections: Vec<MediaRejection> = []
+    let video_page: str = ""
+    let video_tags_seen: u64 = 0
+    let sources_in_video: u64 = 0
+    let nodes_seen: u64 = 0
+    let len: u64 = clipped.len()
+    loop (i: u64 = 0) {
+        if i >= len || nodes_seen >= options.max_html_nodes {
+            break
+        }
+        if clipped.byte(i) == '<' {
+            if intake_starts_with_ci(clipped, i, "<!--") {
+                let end_c: u64 = (try std.text.find_from(clipped, "-->", i + 4)).ok() ?? len
+                continue(if end_c + 3 <= len { end_c + 3 } else { len })
+            }
+            if i + 1 < len && clipped.byte(i + 1) == '/' {
+                let name_end: u64 = loop (j: u64 = i + 2) {
+                    if j >= len || !html_is_tag_name_char(clipped.byte(j)) {
+                        break j
+                    }
+                    continue(j + 1)
+                }
+                let tv: view str = clipped[i + 2..name_end]
+                let tag: str = std.text.ascii_lower_str(tv.to_owned())
+                let gt: u64 = (try std.text.find_from(clipped, ">", name_end)).ok() ?? len
+                if !frames.is_empty() && !frames[frames.len() - 1].skip_text && html_is_block_tag(tag) {
+                    let aid: u64 = frames[frames.len() - 1].anchor_idx
+                    if aid != HTML_NONE {
+                        anchors[aid].text.push(" ")
+                    }
+                }
+                html_pop_matching_frame(mut frames, tag)
+                continue(if gt < len { gt + 1 } else { len })
+            }
+            if i + 1 < len && std.text.is_ascii_alpha(clipped.byte(i + 1)) {
+                nodes_seen += 1
+                let name_end: u64 = loop (j: u64 = i + 1) {
+                    if j >= len || !html_is_tag_name_char(clipped.byte(j)) {
+                        break j
+                    }
+                    continue(j + 1)
+                }
+                let tv: view str = clipped[i + 1..name_end]
+                let tag: str = std.text.ascii_lower_str(tv.to_owned())
+                let (attrs, self_closing, next_i) = html_parse_attrs(clipped, name_end, 32)
+                let parent_in_quote: bool = if frames.is_empty() { false } else { frames[frames.len() - 1].in_quote }
+                let parent_in_video: bool = if frames.is_empty() { false } else { frames[frames.len() - 1].in_video }
+                let parent_gallery: u64 = if frames.is_empty() { HTML_NONE } else { frames[frames.len() - 1].gallery_id }
+                let parent_anchor: u64 = if frames.is_empty() { HTML_NONE } else { frames[frames.len() - 1].anchor_idx }
+                let parent_skip: bool = if frames.is_empty() { false } else { frames[frames.len() - 1].skip_text }
+                let parent_tag: str = if frames.is_empty() { "" } else { frames[frames.len() - 1].tag.clone() }
+                let class_attr: str = html_attr(attrs, "class")
+                let this_quote: bool = parent_in_quote || tag == "blockquote" || tag == "aside" || intake_has_class_token(class_attr, "quote")
+                let this_video: bool = parent_in_video || tag == "video"
+                let this_skip: bool = parent_skip || tag == "script" || tag == "style"
+                let this_gallery: u64 = if intake_has_class_token(class_attr, "gallery") {
+                    nodes_seen
+                } else if tag == "figure" && parent_tag == "article" {
+                    frames.len()
+                } else {
+                    parent_gallery
+                }
+                let this_anchor: u64 = if tag == "a" && html_has_attr(attrs, "href") {
+                    let aid: u64 = anchors.len()
+                    anchors.push(HtmlAnchor {
+                        href: html_attr(attrs, "href")
+                        text: ""
+                        in_quote: this_quote
+                    })
+                    aid
+                } else {
+                    parent_anchor
+                }
+                if !this_skip && parent_anchor != HTML_NONE && html_is_block_tag(tag) {
+                    anchors[parent_anchor].text.push(" ")
+                }
+                if tag == "video" && video_tags_seen < 4 {
+                    if !this_quote {
+                        video_tags_seen += 1
+                        sources_in_video = 0
+                        let poster_raw: str = html_attr(attrs, "poster")
+                        if !poster_raw.is_empty() {
+                            if validate_image_candidate(ImageAttrs { url: poster_raw, base_url: item_url.clone() }, options.max_image_bytes) is .Ok(purl) {
+                                let pkey: str = canonical_url(purl)
+                                if !html_contains_str(posters, pkey) {
+                                    posters.push(pkey)
+                                }
+                            }
+                        }
+                        let src_raw: str = html_attr(attrs, "src")
+                        if !src_raw.is_empty() {
+                            if video_source_url(src_raw, item_url, html_attr(attrs, "type")) is .Some(clip) {
+                                let ckey: str = canonical_url(clip)
+                                let _ = html_push_unique_url(mut video_urls, mut video_keys, move ckey, move clip)
+                            }
+                        }
+                    } else {
+                        rejections.push(MediaRejection { kind: .Video, reason: .Quoted })
+                    }
+                } else if tag == "source" && parent_in_video && !this_quote && sources_in_video < 4 {
+                    let src_raw: str = html_attr(attrs, "src")
+                    if !src_raw.is_empty() {
+                        sources_in_video += 1
+                        if video_source_url(src_raw, item_url, html_attr(attrs, "type")) is .Some(clip) {
+                            let ckey: str = canonical_url(clip)
+                            let _ = html_push_unique_url(mut video_urls, mut video_keys, move ckey, move clip)
+                        }
+                    }
+                } else if tag == "img" && html_has_attr(attrs, "src") {
+                    if this_quote || parent_in_video {
+                        rejections.push(MediaRejection { kind: .Image, reason: .Quoted })
+                    } else if imgs.len() < DEFAULT_MAX_MEDIA_CANDIDATES {
+                        imgs.push(HtmlImg {
+                            src: html_attr(attrs, "src")
+                            length_str: if html_has_attr(attrs, "length") { html_attr(attrs, "length") } else { html_attr(attrs, "filesize") }
+                            width_str: html_attr(attrs, "width")
+                            height_str: html_attr(attrs, "height")
+                            in_quote: this_quote
+                            in_video: parent_in_video
+                            gallery_id: this_gallery
+                            anchor_idx: parent_anchor
+                        })
+                    }
+                }
+                if !self_closing && !html_is_void_tag(tag) && frames.len() < options.max_html_depth {
+                    frames.push(HtmlFrame {
+                        tag
+                        in_quote: this_quote
+                        in_video: this_video
+                        in_main_tweet: false
+                        in_tweet_body: false
+                        in_attachments: false
+                        gallery_id: this_gallery
+                        anchor_idx: this_anchor
+                        skip_text: this_skip
+                    })
+                }
+                continue(next_i)
+            }
+            continue(i + 1)
+        }
+        let next_lt: u64 = (try std.text.find_from(clipped, "<", i)).ok() ?? len
+        if !frames.is_empty() && !frames[frames.len() - 1].skip_text {
+            let aid: u64 = frames[frames.len() - 1].anchor_idx
+            if aid != HTML_NONE && anchors[aid].text.len() < 256 {
+                let tv: view str = clipped[i..next_lt]
+                anchors[aid].text.push(html_decode_text_chunk(tv.to_owned()))
+            }
+        }
+        continue(next_lt)
+    }
+    if looks_nitter {
+        let scanned_anchors: u64 = 0
+        for i in 0..anchors.len() {
+            if scanned_anchors >= 24 {
+                break
+            }
+            if anchors[i].in_quote {
+                continue
+            }
+            scanned_anchors += 1
+            let href: str = anchors[i].href.clone()
+            if resolve_url(item_url, href) is .Some(resolved) {
+                if is_public_url(resolved) {
+                    let canon_link: str = canonical_url(resolved)
+                    if is_own_status_url(canon_link, item_url) && html_is_nitter_video_label(anchors[i].text) {
+                        video_page = item_url.clone()
+                    }
+                }
+            }
+            if safe_video_url(href, item_url, false) is .Some(clip) {
+                let ckey: str = canonical_url(clip)
+                let _ = html_push_unique_url(mut video_urls, mut video_keys, move ckey, move clip)
+            }
+        }
+    }
+    let photo_keeps: Vec<HtmlPhotoKeep> = []
+    for i in 0..imgs.len() {
+        let img_v: view HtmlImg = imgs[i]
+        let candidate: str = match validate_image_candidate(ImageAttrs {
+            url: img_v.src.clone()
+            size: img_v.length_str.clone()
+            width: img_v.width_str.clone()
+            height: img_v.height_str.clone()
+            base_url: item_url.clone()
+        }, options.max_image_bytes) {
+            .Ok(u) => u
+            .Err(reason) => {
+                rejections.push(MediaRejection { kind: .Image, reason })
+                continue
+            }
+        }
+        let key: str = canonical_url(candidate)
+        if html_contains_str(posters, key) {
+            rejections.push(MediaRejection { kind: .Image, reason: .Poster })
+            continue
+        }
+        let is_nitter_photo: bool = looks_nitter && html_is_nitter_photo_url(candidate, item_url)
+        if is_nitter_photo && img_v.anchor_idx == HTML_NONE && html_is_nitter_short_thumb(key) {
+            video_page = item_url.clone()
+            posters.push(key)
+            rejections.push(MediaRejection { kind: .Image, reason: .Poster })
+            continue
+        }
+        if img_v.anchor_idx != HTML_NONE {
+            let aid: u64 = img_v.anchor_idx
+            let .Some(resolved_link) = resolve_url(item_url, anchors[aid].href) else {
+                rejections.push(MediaRejection { kind: .Image, reason: .OtherLink })
+                continue
+            }
+            if !is_public_url(resolved_link) {
+                rejections.push(MediaRejection { kind: .Image, reason: .UnsafeUrl })
+                continue
+            }
+            let link_key: str = canonical_url(resolved_link)
+            if is_nitter_photo && is_own_status_url(link_key, item_url) && (html_is_nitter_img_video_label(anchors[aid].text) || html_is_nitter_video_thumb(key)) {
+                video_page = item_url.clone()
+                posters.push(key)
+                rejections.push(MediaRejection { kind: .Image, reason: .Poster })
+                continue
+            }
+            if is_nitter_photo && html_is_nitter_photo_url(link_key, item_url) && is_public_url(link_key) {
+                candidate = link_key.clone()
+                key = link_key
+            } else if link_key != item_url && link_key != key {
+                rejections.push(MediaRejection { kind: .Image, reason: .OtherLink })
+                continue
+            }
+        }
+        let dup: bool = for k in 0..photo_keeps.len() {
+            if photo_keeps[k].canonical == key {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            rejections.push(MediaRejection { kind: .Image, reason: .Duplicate })
+            continue
+        }
+        photo_keeps.push(HtmlPhotoKeep {
+            url: candidate
+            canonical: key
+            is_nitter_photo
+            gallery_id: img_v.gallery_id
+        })
+    }
+    let nitter_count: u64 = 0
+    for i in 0..photo_keeps.len() {
+        if photo_keeps[i].is_nitter_photo {
+            nitter_count += 1
+        }
+    }
+    let selected_images: Vec<str> = []
+    if nitter_count >= 2 {
+        for i in 0..photo_keeps.len() {
+            if photo_keeps[i].is_nitter_photo {
+                selected_images.push(photo_keeps[i].url.clone())
+            }
+        }
+    } else {
+        let first_gallery: u64 = HTML_NONE
+        let gallery_count: u64 = 0
+        let mixed_gallery: bool = false
+        for i in 0..photo_keeps.len() {
+            let gid: u64 = photo_keeps[i].gallery_id
+            if gid != HTML_NONE {
+                if first_gallery == HTML_NONE {
+                    first_gallery = gid
+                } else if gid != first_gallery {
+                    mixed_gallery = true
+                }
+                gallery_count += 1
+            }
+        }
+        if !mixed_gallery && gallery_count >= 2 {
+            for i in 0..photo_keeps.len() {
+                if photo_keeps[i].gallery_id != HTML_NONE {
+                    selected_images.push(photo_keeps[i].url.clone())
+                }
+            }
+        } else if photo_keeps.len() == 1 {
+            selected_images.push(photo_keeps[0].url.clone())
+        } else if photo_keeps.len() > 1 {
+            for _ in 0..photo_keeps.len() {
+                rejections.push(MediaRejection { kind: .Image, reason: .Ambiguous })
+            }
+        }
+    }
+    InlineMedia {
+        images: selected_images
+        videos: video_urls
+        video_page
+        posters
+        rejections
+    }
+}
+
+pub fn extract_own_nitter_clips(raw_html: str, page_url: str, options: ParseOptions) -> Vec<str> {
+    if extract_nitter_status(page_url) is .None {
+        return []
+    }
+    let clipped: str = html_slice_bounded(raw_html, options.max_feed_bytes)
+    let frames: Vec<HtmlFrame> = []
+    let urls: Vec<str> = []
+    let keys: Vec<str> = []
+    let matched_nodes: u64 = 0
+    let nodes_seen: u64 = 0
+    let len: u64 = clipped.len()
+    loop (i: u64 = 0) {
+        if i >= len || nodes_seen >= options.max_xml_nodes || matched_nodes >= 12 {
+            break
+        }
+        if clipped.byte(i) == '<' {
+            if intake_starts_with_ci(clipped, i, "<!--") {
+                let end_c: u64 = (try std.text.find_from(clipped, "-->", i + 4)).ok() ?? len
+                continue(if end_c + 3 <= len { end_c + 3 } else { len })
+            }
+            if i + 1 < len && clipped.byte(i + 1) == '/' {
+                let name_end: u64 = loop (j: u64 = i + 2) {
+                    if j >= len || !html_is_tag_name_char(clipped.byte(j)) {
+                        break j
+                    }
+                    continue(j + 1)
+                }
+                let tv: view str = clipped[i + 2..name_end]
+                let tag: str = std.text.ascii_lower_str(tv.to_owned())
+                let gt: u64 = (try std.text.find_from(clipped, ">", name_end)).ok() ?? len
+                html_pop_matching_frame(mut frames, tag)
+                continue(if gt < len { gt + 1 } else { len })
+            }
+            if i + 1 < len && std.text.is_ascii_alpha(clipped.byte(i + 1)) {
+                nodes_seen += 1
+                let name_end: u64 = loop (j: u64 = i + 1) {
+                    if j >= len || !html_is_tag_name_char(clipped.byte(j)) {
+                        break j
+                    }
+                    continue(j + 1)
+                }
+                let tv: view str = clipped[i + 1..name_end]
+                let tag: str = std.text.ascii_lower_str(tv.to_owned())
+                let (attrs, self_closing, next_i) = html_parse_attrs(clipped, name_end, 32)
+                let p_quote: bool = if frames.is_empty() { false } else { frames[frames.len() - 1].in_quote }
+                let p_video: bool = if frames.is_empty() { false } else { frames[frames.len() - 1].in_video }
+                let p_main: bool = if frames.is_empty() { false } else { frames[frames.len() - 1].in_main_tweet }
+                let p_body: bool = if frames.is_empty() { false } else { frames[frames.len() - 1].in_tweet_body }
+                let p_att: bool = if frames.is_empty() { false } else { frames[frames.len() - 1].in_attachments }
+                let class_attr: str = html_attr(attrs, "class")
+                let this_quote: bool = p_quote || tag == "blockquote" || intake_has_class_token(class_attr, "quote")
+                let this_main: bool = p_main || intake_has_class_token(class_attr, "main-tweet")
+                let this_body: bool = p_body || (this_main && intake_has_class_token(class_attr, "tweet-body"))
+                let this_att: bool = p_att || (this_body && intake_has_class_token(class_attr, "attachments"))
+                let this_video: bool = p_video || tag == "video"
+                if this_att && !this_quote {
+                    if tag == "a" && html_has_attr(attrs, "href") {
+                        let href: str = html_attr(attrs, "href")
+                        if intake_contains_ci(href, ".mp4") || intake_has_class_token(class_attr, "video-download") {
+                            matched_nodes += 1
+                            if !html_is_stream_or_webm(href) {
+                                if safe_video_url(href, page_url, true) is .Some(clip) {
+                                    let ckey: str = canonical_url(clip)
+                                    let _ = html_push_unique_url(mut urls, mut keys, move ckey, move clip)
+                                }
+                            }
+                        }
+                    } else if tag == "video" && html_has_attr(attrs, "src") {
+                        matched_nodes += 1
+                        if video_source_url(html_attr(attrs, "src"), page_url, html_attr(attrs, "type")) is .Some(clip) {
+                            let ckey: str = canonical_url(clip)
+                            let _ = html_push_unique_url(mut urls, mut keys, move ckey, move clip)
+                        }
+                    } else if tag == "source" && p_video && html_has_attr(attrs, "src") {
+                        matched_nodes += 1
+                        if video_source_url(html_attr(attrs, "src"), page_url, html_attr(attrs, "type")) is .Some(clip) {
+                            let ckey: str = canonical_url(clip)
+                            let _ = html_push_unique_url(mut urls, mut keys, move ckey, move clip)
+                        }
+                    }
+                }
+                if !self_closing && !html_is_void_tag(tag) && frames.len() < options.max_html_depth {
+                    frames.push(HtmlFrame {
+                        tag
+                        in_quote: this_quote
+                        in_video: this_video
+                        in_main_tweet: this_main
+                        in_tweet_body: this_body
+                        in_attachments: this_att
+                        gallery_id: HTML_NONE
+                        anchor_idx: HTML_NONE
+                        skip_text: false
+                    })
+                }
+                continue(next_i)
+            }
+            continue(i + 1)
+        }
+        let next_lt: u64 = (try std.text.find_from(clipped, "<", i)).ok() ?? len
+        continue(next_lt)
+    }
+    if urls.len() > options.max_video_urls {
+        urls.truncate(options.max_video_urls)
+    }
+    urls
+}

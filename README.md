@@ -1,4 +1,4 @@
-![Signal News Bot — Nexus, version 1.1.7](docs/swift.svg)
+![Signal News Bot — Crimson, version 1.2.1](docs/swift.svg)
 
 [**Download installer**](https://github.com/prrhesia/signal-news-bot/releases) ·
 [Fresh install](docs/INSTALL.md) · [Upgrade](docs/OPERATIONS.md#update-procedure) ·
@@ -16,7 +16,9 @@ message when the story changes. Run it yourself on a Debian VPS.
 
 *Example with the optional rolling count, relevance score and article age.*
 
-## Nexus at a glance
+## Crimson at a glance
+
+[Crimson 1.2.1](docs/CRIMSON.md) adds [custom OpenAI-compatible providers](docs/PROVIDERS.md#custom-providers), a synthetic connection test and adjustable fallback priority alongside watched feeds and native Blood ranking. [Existing Debian 13 JVM installations](docs/CRIMSON-UPGRADE.md) have a separate upgrade path.
 
 [Set up groups, AI priority and private administration](docs/NEXUS.md).
 One Signal account serves separate newsrooms. The existing destination stays
@@ -63,7 +65,7 @@ subscriptions, history, keys, and account state.
 - **Group controls:** `/status`, `/usage`, `/mode preview`, `/pause`, and
   `/help`. Private administration requires dashboard pairing.
 
-See [how Nexus was measured](docs/VERIFICATION.md) for offline results and limits.
+See [past release measurements](docs/VERIFICATION.md) for offline results and limits.
 
 ## Privacy and limits
 

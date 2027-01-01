@@ -1,5 +1,23 @@
 # Release verification
 
+## 1.2.0 Crimson — local candidate, December 31, 2026
+
+Medians of three import-asserted alternating pairs against the verified Nexus 1.1.7 archive using the same drivers, pinned dependencies, CPython 3.13.18, and temporary SQLite databases on the development Intel host. Publishers, model calls, and Signal were simulated. Crimson ran with both generic Blood binaries (`newsbot/crimson-rank` and `newsbot/crimson-service`) live, including `simple_rss` → Blood opcode `'I'` → `feedparser` fallback. This does not predict VPS throughput or show a 200× improvement.
+
+| Local workload | Nexus 1.1.7 | Crimson 1.2.0 | Speedup / change |
+|---|---:|---:|---:|
+| 200 plain RSS feeds, two polls each | 9.70 s (50.7 MiB) | 3.23 s (49.6 MiB) | 3.00× (66.7% less) |
+| 600 plain RSS feeds, two polls each | 23.35 s (51.8 MiB) | 9.22 s (50.9 MiB) | 2.53× (60.5% less) |
+| 600 mixed RSS/Atom/social feeds, two polls each | 23.78 s (52.2 MiB) | 7.32 s (51.2 MiB) | 3.25× (69.2% less) |
+| Intake to one mock send, offsets 1, 5 and 9 s | 218 ms | 51 ms | 4.27× (76.6% less) |
+| Screen 60 stories against 2,500 prior rows | 0.991 s (59.9 MiB) | 0.824 s (60.3 MiB) | 1.20× (16.9% less) |
+
+On `600 --mixed`, both Nexus 1.1.7 and Crimson 1.2.0 produced 12,600 unique items (12,000 baseline, 600 newly queued, 0 feed failures) with identical field-by-field SHA-256 (`6808258235a0189c3d4ed5bcf035c3d0eb806adf4d447caf307cc935f357be83`) and 45 KB smaller DB page bytes (`4,046,848` → `4,001,792`). Direct parser micro-benchmark on 20-entry feeds: Atom `3.88 ms` → `0.45 ms` (8.57×), social CDATA HTML + `<img>` `8.92 ms` → `0.64 ms` (13.93×); plain ASCII RSS stays on `simple_rss` (`0.27 ms` vs `0.47 ms`). `native_feed` gates entry counts and RFC-2822/ISO-8601 date formats so GUID-only items and unusual date strings fall back cleanly to `feedparser`.
+
+All three agents completed two implementation/review loops plus a final live-binary adversarial verification sweep: Blood package suites passed (`crimson` 3/3, `intake` 14/14, `planning` 9/9, `signalwire`+`commands`+`replay` 22/22, `editor` 16/16), 31 `D`/`F`/`R`/`V`/`P` probes passed natively and under baseline `qemu64`, 57 framing/control/emoji/receipt probes passed, and `'I'`/`'Q'`/`'B'` XXE, billion-laughs, deep nesting, oversized frame, extreme integer, and duplicate-`gid` probes passed. Both binaries are generic amd64 PIE ELFs linking only `libc.so.6` and the loader (`GLIBC_2.34`). Source matrix passed 236/236 (0 skipped) on Python 3.11.18, 3.13.18, and 3.14; `replay_editorial.py` blocked 3/3 rewrites, sent 2/2 follow-ups, and sent 0 off-focus items.
+
+Known limits: `contains_credential` skips keys shorter than 8 characters (to avoid false positives on short prose words) and does not match mixed-case percent-encoding or double-encoding; the dependency audit still lists [Pillow CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9) with no upstream patch (the bot does not call `ImageMath` and only allows JPEG/PNG/GIF/WEBP). Real hosted-model quality, X availability, live Signal delivery, and VPS runtime footprint remain unverified.
+
 ## 1.1.7 Nexus — December 18, 2026
 
 The Swift 1.1.6 installer matched the pre-edit source. A synthetic upgrade compared 17 predecessor tables, preserved the account marker, configuration, votes (+4 effect), edit target, active mute, queued item and usage. A send interrupted before restart became uncertain. Integrity passed. Test coverage includes group routing, isolated subscriptions, admin pairing and revocation, weighted contention, group backups and unchanged-body parsing.

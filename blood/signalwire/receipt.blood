@@ -1,0 +1,520 @@
+namespace signalwire.receipt
+
+@derive(Copy, Eq, Show)
+pub enum ItemDeliveryState {
+    Outbox
+    Sending
+    Sent
+    Uncertain
+}
+
+@derive(Eq, Show)
+pub enum DeliveryOutcome {
+    Confirmed { timestamp_ms: i64, recipient_count: u64 }
+    Partial { timestamp_ms: i64, succeeded: u64, failed: u64 }
+    Uncertain { timestamp_ms: Option<i64>, reason: str }
+    NotSent { reason: str }
+}
+
+pub fn DeliveryOutcome.delivered_some(outcome: DeliveryOutcome) -> bool {
+    match outcome {
+        .Confirmed { .. } => true
+        .Partial { succeeded, .. } => succeeded > 0
+        .Uncertain { .. } => false
+        .NotSent { .. } => false
+    }
+}
+
+pub fn DeliveryOutcome.signal_timestamp_ms(outcome: DeliveryOutcome) -> Option<i64> {
+    match outcome {
+        .Confirmed { timestamp_ms, .. } => .Some(timestamp_ms)
+        .Partial { timestamp_ms, .. } => .Some(timestamp_ms)
+        .Uncertain { timestamp_ms, .. } => timestamp_ms
+        .NotSent { .. } => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct SlotDecision {
+    pub item_state: ItemDeliveryState
+    pub release_slot: bool
+    pub record_receipt: bool
+    pub receipt_timestamp_ms: Option<i64>
+    pub retry_automatically: bool
+    pub event_note: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplyCleanupDecision {
+    pub schedule_cleanup: bool
+    pub target_timestamp_ms: Option<i64>
+    pub due_ms: Option<i64>
+    pub partial_warning: bool
+}
+
+@derive(Eq, Show)
+pub struct EditReceiptDecision {
+    pub confirmed: bool
+    pub target_to_index_ms: Option<i64>
+    pub mark_failed: bool
+}
+
+@derive(Eq, Show)
+pub struct RecipientStatus {
+    pub has_type: bool
+    pub kind: str
+}
+
+@derive(Eq, Show)
+pub struct ParsedReceipt {
+    pub timestamp_ms: Option<i64>
+    pub has_errors: bool
+    pub recipients_valid: bool
+    pub recipients: Vec<RecipientStatus>
+}
+
+pub fn strict_json_i64(node: std.json.DocNode) -> Option<i64> {
+    if !node.is_number() {
+        return .None
+    }
+    let raw = node.raw_bytes()
+    if raw.is_empty() {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let valid_digit = std.text.is_ascii_digit(b)
+        let valid_sign = i == 0 && b == 45u8
+        if !valid_digit && !valid_sign {
+            return .None
+        }
+    }
+    node.as_i64()
+}
+
+priv fn node_is_truthy(node: std.json.DocNode) -> bool {
+    match node.kind() {
+        .Null => false
+        .Bool => node.as_bool() ?? false
+        .Number => {
+            match node.as_f64() {
+                .Some(v) => v != 0.0
+                .None => true
+            }
+        }
+        .Str => {
+            match node.as_str() {
+                .Some(s) => !s.is_empty()
+                .None => false
+            }
+        }
+        .Array => node.len() > 0
+        .Object => node.len() > 0
+    }
+}
+
+pub fn parse_rpc_receipt(result_node: std.json.DocNode) -> ParsedReceipt {
+    if !result_node.is_object() {
+        return ParsedReceipt {
+            timestamp_ms: .None
+            has_errors: false
+            recipients_valid: false
+            recipients: Vec.new<RecipientStatus>()
+        }
+    }
+    let timestamp_ms: Option<i64> = match result_node.get("timestamp") {
+        .Some(ts_node) => {
+            match strict_json_i64(ts_node) {
+                .Some(ts) if ts > 0 => Option.Some(ts)
+                _ => Option.None
+            }
+        }
+        .None => Option.None
+    }
+    let has_errors = match result_node.get("errors") {
+        .Some(err_node) => node_is_truthy(err_node)
+        .None => false
+    }
+    let recipients = Vec.new<RecipientStatus>()
+    let recipients_valid = match result_node.get("results") {
+        .None => true
+        .Some(list_node) => {
+            if !list_node.is_array() {
+                false
+            } else {
+                let it = list_node.elems()
+                loop {
+                    let .Some(elem) = it.next(list_node) else { break true }
+                    if !elem.is_object() {
+                        break false
+                    }
+                    match elem.get("type") {
+                        .None => recipients.push(RecipientStatus { has_type: false, kind: "" })
+                        .Some(type_node) => {
+                            if type_node.is_null() {
+                                recipients.push(RecipientStatus { has_type: false, kind: "" })
+                            } else if type_node.as_str() is .Some(kind) {
+                                recipients.push(RecipientStatus { has_type: true, kind })
+                            } else {
+                                recipients.push(RecipientStatus { has_type: true, kind: "INVALID" })
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+        }
+    }
+    ParsedReceipt {
+        timestamp_ms
+        has_errors
+        recipients_valid
+        recipients
+    }
+}
+
+pub fn classify_receipt_node(result_node: std.json.DocNode, deletion: bool) -> DeliveryOutcome {
+    let parsed = parse_rpc_receipt(result_node)
+    let .Some(ts) = parsed.timestamp_ms else {
+        return .Uncertain {
+            timestamp_ms: .None
+            reason: "Signal did not confirm a message timestamp; inspect group before retrying"
+        }
+    }
+    if parsed.has_errors || !parsed.recipients_valid || (deletion && parsed.recipients.is_empty()) {
+        let succeeded = count_explicit_success(parsed.recipients.view_of())
+        let failed = if parsed.recipients_valid && parsed.recipients.len() >= succeeded {
+            parsed.recipients.len() - succeeded
+        } else {
+            0
+        }
+        if succeeded > 0 {
+            return .Partial { timestamp_ms: ts, succeeded, failed }
+        }
+        return .Uncertain {
+            timestamp_ms: .Some(ts)
+            reason: "Possible partial delivery; inspect group before retrying"
+        }
+    }
+    let bad_count: u64 = 0
+    let explicit_success: u64 = 0
+    for r in parsed.recipients {
+        if r.has_type {
+            if r.kind == "SUCCESS" {
+                explicit_success += 1
+            } else {
+                bad_count += 1
+            }
+        } else if deletion {
+            bad_count += 1
+        }
+    }
+    if bad_count > 0 {
+        if explicit_success > 0 {
+            .Partial { timestamp_ms: ts, succeeded: explicit_success, failed: bad_count }
+        } else {
+            .Uncertain {
+                timestamp_ms: .Some(ts)
+                reason: "Possible partial delivery; inspect group before retrying"
+            }
+        }
+    } else {
+        .Confirmed { timestamp_ms: ts, recipient_count: parsed.recipients.len() }
+    }
+}
+
+priv fn count_explicit_success(recipients: [RecipientStatus]) -> u64 {
+    let count: u64 = 0
+    for r in recipients {
+        if r.has_type && r.kind == "SUCCESS" {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn classify_receipt_json(result_json: str, deletion: bool) -> DeliveryOutcome {
+    let doc = std.json.Doc.parse(result_json) catch {
+        _ => {
+            return .Uncertain {
+                timestamp_ms: .None
+                reason: "Signal did not confirm a message timestamp; inspect group before retrying"
+            }
+        }
+    }
+    classify_receipt_node(doc.root(), deletion)
+}
+
+pub fn classify_transport_failure(reached_signal: bool, reason: str) -> DeliveryOutcome {
+    if reached_signal {
+        .Uncertain { timestamp_ms: .None, reason: reason.clone() }
+    } else {
+        .NotSent { reason: reason.clone() }
+    }
+}
+
+pub fn decide_send_slot(outcome: DeliveryOutcome) -> SlotDecision {
+    match outcome {
+        .Confirmed { timestamp_ms, .. } => SlotDecision {
+            item_state: .Sent
+            release_slot: false
+            record_receipt: true
+            receipt_timestamp_ms: .Some(timestamp_ms)
+            retry_automatically: false
+            event_note: ""
+        }
+        .Partial { timestamp_ms, .. } => SlotDecision {
+            item_state: .Uncertain
+            release_slot: false
+            record_receipt: true
+            receipt_timestamp_ms: .Some(timestamp_ms)
+            retry_automatically: false
+            event_note: "Signal delivery unconfirmed; item moved to uncertain, not retried automatically"
+        }
+        .Uncertain { timestamp_ms, .. } => SlotDecision {
+            item_state: .Uncertain
+            release_slot: false
+            record_receipt: false
+            receipt_timestamp_ms: timestamp_ms
+            retry_automatically: false
+            event_note: "Signal delivery unconfirmed; item moved to uncertain, not retried automatically"
+        }
+        .NotSent { .. } => SlotDecision {
+            item_state: .Uncertain
+            release_slot: true
+            record_receipt: false
+            receipt_timestamp_ms: .None
+            retry_automatically: false
+            event_note: "Signal connection failed before sending; dashboard can requeue or dismiss."
+        }
+    }
+}
+
+pub fn decide_reply_cleanup(
+    outcome: DeliveryOutcome
+    command: str
+    cleanup_enabled: bool
+    scope_unchanged: bool
+    now_s: i64
+    ttl_seconds: i64
+) -> ReplyCleanupDecision {
+    if !cleanup_enabled || !scope_unchanged || signalwire.formatting.keeps_reply(command) {
+        return ReplyCleanupDecision {
+            schedule_cleanup: false
+            target_timestamp_ms: .None
+            due_ms: .None
+            partial_warning: false
+        }
+    }
+    let delivered = outcome.delivered_some()
+    let partial = outcome is .Partial { .. }
+    if !delivered {
+        return ReplyCleanupDecision {
+            schedule_cleanup: false
+            target_timestamp_ms: .None
+            due_ms: .None
+            partial_warning: false
+        }
+    }
+    let .Some(raw_ts) = outcome.signal_timestamp_ms() else {
+        return ReplyCleanupDecision {
+            schedule_cleanup: false
+            target_timestamp_ms: .None
+            due_ms: .None
+            partial_warning: false
+        }
+    }
+    let .Some(valid_ts) = signalwire.scope.validate_delete_timestamp(raw_ts, now_s) else {
+        return ReplyCleanupDecision {
+            schedule_cleanup: false
+            target_timestamp_ms: .None
+            due_ms: .None
+            partial_warning: false
+        }
+    }
+    let ttl_ms: i64 = if ttl_seconds <= 0 {
+        0i64
+    } else if ttl_seconds > std.i64.MAX / 1000 {
+        return ReplyCleanupDecision {
+            schedule_cleanup: false
+            target_timestamp_ms: .None
+            due_ms: .None
+            partial_warning: false
+        }
+    } else {
+        ttl_seconds * 1000
+    }
+    if valid_ts > std.i64.MAX - ttl_ms {
+        return ReplyCleanupDecision {
+            schedule_cleanup: false
+            target_timestamp_ms: .None
+            due_ms: .None
+            partial_warning: false
+        }
+    }
+    ReplyCleanupDecision {
+        schedule_cleanup: true
+        target_timestamp_ms: .Some(valid_ts)
+        due_ms: .Some(valid_ts + ttl_ms)
+        partial_warning: partial
+    }
+}
+
+pub fn decide_edit_outcome(outcome: DeliveryOutcome) -> EditReceiptDecision {
+    match outcome {
+        .Confirmed { timestamp_ms, .. } => EditReceiptDecision {
+            confirmed: true
+            target_to_index_ms: .Some(timestamp_ms)
+            mark_failed: false
+        }
+        .Partial { timestamp_ms, .. } => EditReceiptDecision {
+            confirmed: false
+            target_to_index_ms: .Some(timestamp_ms)
+            mark_failed: true
+        }
+        .Uncertain { timestamp_ms, .. } => EditReceiptDecision {
+            confirmed: false
+            target_to_index_ms: timestamp_ms
+            mark_failed: true
+        }
+        .NotSent { .. } => EditReceiptDecision {
+            confirmed: false
+            target_to_index_ms: .None
+            mark_failed: true
+        }
+    }
+}
+
+pub fn decide_delete_state(outcome: DeliveryOutcome) -> str {
+    match outcome {
+        .Confirmed { .. } => "accepted"
+        _ => "unconfirmed"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SlotEntry {
+    pub id: u64
+    pub group_id: str
+    pub account_selector: str
+    pub item_id: u64
+    pub at_s: i64
+    pub pending: bool
+    pub released: bool
+}
+
+pub struct SendAttemptLedger {
+    pub next_id: u64
+    pub entries: Vec<SlotEntry>
+}
+
+pub fn SendAttemptLedger.new() -> SendAttemptLedger {
+    SendAttemptLedger {
+        next_id: 1
+        entries: Vec.new<SlotEntry>()
+    }
+}
+
+pub fn SendAttemptLedger.used_in_window_with_aliases(
+    ledger: SendAttemptLedger
+    group_id: str
+    account_selector: str
+    aliases: [str]
+    now_s: i64
+) -> u64 {
+    let cutoff = now_s - 3600
+    let count: u64 = 0
+    for entry in ledger.entries {
+        if entry.released || entry.group_id != group_id {
+            continue
+        }
+        let account_match = if entry.account_selector.is_empty() || account_selector.is_empty() {
+            true
+        } else if std.text.eq_ignore_ascii_case(entry.account_selector, account_selector) {
+            true
+        } else {
+            loop (i: u64 = 0) {
+                if i >= aliases.len() {
+                    break false
+                }
+                if std.text.eq_ignore_ascii_case(entry.account_selector, aliases[i]) {
+                    break true
+                }
+                continue(i + 1)
+            }
+        }
+        if !account_match {
+            continue
+        }
+        if entry.pending || entry.at_s > cutoff {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn SendAttemptLedger.used_in_window(
+    ledger: SendAttemptLedger
+    group_id: str
+    account_selector: str
+    now_s: i64
+) -> u64 {
+    let empty = Vec.new<str>()
+    ledger.used_in_window_with_aliases(group_id, account_selector, empty.view_of(), now_s)
+}
+
+pub fn SendAttemptLedger.reserve(
+    mut ledger: SendAttemptLedger
+    group_id: str
+    account_selector: str
+    item_id: u64
+    max_per_hour: u64
+    emergency: bool
+    now_s: i64
+) -> Option<(u64, u64)> {
+    let used = ledger.used_in_window(group_id, account_selector, now_s)
+    if !emergency && used >= max_per_hour {
+        return .None
+    }
+    let id = ledger.next_id
+    ledger.next_id += 1
+    ledger.entries.push(SlotEntry {
+        id
+        group_id: group_id.clone()
+        account_selector: account_selector.clone()
+        item_id
+        at_s: now_s
+        pending: true
+        released: false
+    })
+    .Some((id, used))
+}
+
+pub fn SendAttemptLedger.finish(
+    mut ledger: SendAttemptLedger
+    slot_id: u64
+    outcome: DeliveryOutcome
+    now_s: i64
+) -> SlotDecision {
+    let decision = decide_send_slot(outcome)
+    for entry in mut ledger.entries {
+        if entry.id == slot_id {
+            entry.pending = false
+            entry.released = decision.release_slot
+            entry.at_s = now_s
+            break
+        }
+    }
+    decision
+}
+
+pub fn SendAttemptLedger.prune_expired(mut ledger: SendAttemptLedger, now_s: i64) {
+    let cutoff = now_s - 3600
+    let kept = Vec.new<SlotEntry>()
+    for entry in move std.mem.take(mut ledger.entries) {
+        if entry.pending || (!entry.released && entry.at_s > cutoff) {
+            kept.push(entry)
+        }
+    }
+    ledger.entries = kept
+}

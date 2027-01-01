@@ -1,0 +1,37 @@
+namespace editor
+
+@derive(std.Json)
+pub struct Quota {
+    pub requests: i64
+    pub tokens: i64
+    pub requests_reset: f64
+    pub tokens_reset: f64
+}
+
+pub fn quota_reset(quota: Quota) -> f64 {
+    let requests = if quota.requests == 0 { quota.requests_reset } else { 0.0 }
+    let tokens = if quota.tokens == 0 { quota.tokens_reset } else { 0.0 }
+    if tokens > requests { tokens } else { requests }
+}
+
+pub fn snapshot_stale(tokens: bool, checked: f64, reset: Option<f64>, now: f64) -> bool {
+    let limit = if tokens { 60.0 } else { 120.0 }
+    if checked != 0.0 && now - checked > limit { return true }
+    match reset {
+        .Some(at) => at <= now
+        .None => false
+    }
+}
+
+pub fn local_remaining(cap: i64, used: i64) -> i64 {
+    if used < 0 || used >= cap { 0 } else { cap - used }
+}
+
+pub fn backoff_ceiling(failures: u64) -> i64 {
+    match failures {
+        0 => 15
+        1 => 30
+        2 => 60
+        _ => 120
+    }
+}

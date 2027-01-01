@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 224" role="img" aria-labelledby="title desc">
-  <title id="title">Signal News Bot · Nexus</title>
+  <title id="title">Signal News Bot · Crimson</title>
   <desc id="desc">Feed entries converge into a single outgoing paper bird.</desc>
   <defs>
     <linearGradient id="night" x2="1" y2="0.4">
@@ -12,7 +12,7 @@
   <rect width="960" height="224" rx="19" fill="url(#night)"/>
   <path fill="url(#dots)" d="M500 0h440q20 0 20 20v184q0 20-20 20H500z"/>
   <g font-family="system-ui,sans-serif">
-    <text x="46" y="54" font-size="14" font-weight="700" letter-spacing="3" fill="#76ead7">NEXUS  /  1.1.7</text>
+    <text x="46" y="54" font-size="14" font-weight="700" letter-spacing="3" fill="#76ead7">CRIMSON  /  1.2.1</text>
     <text x="43" y="122" font-size="56" font-weight="750" letter-spacing="-2" fill="#f4faff">Signal News Bot</text>
     <text x="46" y="170" fill="#b9d6eb" font-size="20">RSS and Atom briefings for your Signal groups</text>
   </g>

@@ -1,0 +1,31 @@
+namespace editor
+
+@derive(std.Json)
+pub struct Row {
+    pub importance: i64
+    pub shift: i64
+    pub post: bool
+    pub on_focus: bool
+    pub excluded: bool
+    pub duplicate: bool
+}
+
+@derive(std.Json)
+pub struct Batch {
+    pub threshold: i64
+    pub rows: Vec<Row>
+}
+
+pub fn eligible(row: Row, threshold: i64) -> bool {
+    if !row.post || !row.on_focus || row.excluded || row.duplicate { return false }
+    if threshold <= 0 { return true }
+    if threshold > 100 { return false }
+    if row.shift > 0 { return row.importance >= threshold - row.shift }
+    row.importance >= threshold && row.shift >= threshold - row.importance
+}
+
+pub fn decide(batch: Batch) -> Vec<bool> {
+    let result: Vec<bool> = []
+    for row in batch.rows { result.push(eligible(row, batch.threshold)) }
+    result
+}

@@ -1,14 +1,16 @@
 # Signal News Bot — Start here
 
+See [Crimson 1.2.1](CRIMSON.md) for watched feeds, native ranking and optional providers. Existing Debian 13 JVM installations should use the [Crimson upgrade guide](CRIMSON-UPGRADE.md).
+
 Signal News Bot polls RSS/Atom feeds, uses hosted AI to pick and summarize
-relevant developments, and posts to one configured Signal group. It runs with
+relevant developments, and posts to registered Signal groups. It runs with
 Python, SQLite, and systemd; its dashboard is private.
 
 ## Install on your own VPS
 
 1. Obtain the versioned installer and its matching `.sha256` from the trusted
    project source. Do not substitute GitHub's automatic source-code download.
-   For 1.1.7 (Nexus), run `sha256sum -c signal-news-bot-1.1.7.tar.gz.sha256` in the
+   For 1.2.1 (Crimson), run `sha256sum -c signal-news-bot-1.2.1.tar.gz.sha256` in the
    download directory before extracting.
 2. On a fresh Debian 12+ x86_64 VPS, follow the install and registration
    instructions in the [installation guide](INSTALL.md). Register your own dedicated

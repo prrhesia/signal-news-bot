@@ -8,7 +8,9 @@ from pathlib import Path
 from aiohttp import web
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+from .ai_check import probe_custom
 from .config import validate_models
+from .custom import chat_url
 from .editorial import metadata, recorded_context
 from .feeds import item_images, item_videos, parse_opml
 from .formatting import duration_label
@@ -104,7 +106,7 @@ def create_app(config, store, pool, signal, engine, hub=None, prefix=""):
             visible_feeds = store.rows(f"SELECT * FROM feeds WHERE {condition} ORDER BY title,id LIMIT 50 OFFSET ?",
                                        (needle, needle, (number - 1) * 50))
         if page in {"models", "settings"}:
-            fields = {"name", "provider", "model", "daily_requests", "enabled", "json_mode", "account_id"}
+            fields = {"name", "provider", "model", "daily_requests", "enabled", "json_mode", "account_id", "base_url", "priority", "allow_custom"}
             models = [{k: v for k, v in m.items() if k in fields} for m in config.data["models"]]
         if page == "models":
             quotas = pool.status()
@@ -216,10 +218,28 @@ def create_app(config, store, pool, signal, engine, hub=None, prefix=""):
         models = [dict(m) for m in config.data["models"]]
         old = next((m for m in models if m["name"] == name), {})
         models = [m for m in models if m["name"] != name]
+        if data.get("action") == "test":
+            if old.get("provider") != "custom":
+                raise ValueError("Save the custom model before testing it.")
+            _, result = await probe_custom(config, pool.store, old)
+            html = env.get_template("result.html").render(result=result, version=VERSION, page="models")
+            return web.Response(text=html, content_type="text/html")
         if data.get("action") != "delete":
-            entry = {"name": name, "provider": str(data["provider"]), "model": str(data["model"]).strip(),
-                "account_id": str(data.get("account_id", "")).strip(),
-                "key": str(data.get("key", "")).strip() or (old.get("key", "") if old.get("provider") == data["provider"] else ""),
+            if data.get("action") == "add" and old:
+                raise ValueError("This alias is already in use.")
+            key = str(data.get("key", "")).strip()
+            provider = str(data["provider"])
+            same_route = old.get("provider") == provider
+            options = {}
+            if provider == "custom":
+                url = chat_url(str(data.get("base_url", "")).strip())
+                same_route = same_route and chat_url(old["base_url"]) == url
+                if not same_route and not key:
+                    raise ValueError("Enter a new dedicated API key for this endpoint.")
+                options.update(base_url=url, allow_custom="allow_custom" in data)
+            entry = {**options, "name": name, "provider": provider, "priority": int(data.get("priority", 100)), "model": str(data["model"]).strip(),
+                "account_id": str(data.get("account_id", "")).strip() if provider == "cloudflare" else "",
+                "key": key or (old.get("key", "") if same_route else ""),
                 "daily_requests": int(data["daily_requests"]), "enabled": "enabled" in data, "json_mode": "json_mode" in data}
             # Preserve routing priority when editing an existing entry.
             if old:

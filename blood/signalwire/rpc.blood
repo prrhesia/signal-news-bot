@@ -1,0 +1,515 @@
+namespace signalwire.rpc
+
+pub const MAX_RPC_RESPONSE_BYTES: u64 = 2000000
+pub const RPC_ENDPOINT_PATH: str = "/api/v1/rpc"
+
+@derive(Eq, Show)
+pub enum WireError {
+    InactiveDestination { reason: str }
+    NoGroupSelected
+    NoAccountSelected
+    AccountAmbiguous { count: u64 }
+    CannotIdentifyAccount
+    InvalidDeleteTarget
+    ScopeChanged
+    HttpStatus { status: u64 }
+    ResponseTooLarge { len: u64, limit: u64 }
+    MalformedJson { detail: str }
+    MalformedResponse { detail: str }
+    ResponseIdMismatch { expected: str, got: str }
+    RpcError { code: Option<i64>, message: str }
+    ConnectFailed { detail: str }
+    Timeout { detail: str }
+}
+
+@derive(Eq, Show)
+pub struct QuoteRef {
+    pub timestamp_ms: i64
+    pub author: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct SendGroupRequest {
+    pub group_id: str
+    pub message: signalwire.formatting.SignalText
+    pub attachments: Vec<str>
+    pub edit_timestamp_ms: Option<i64>
+    pub quote: Option<QuoteRef>
+}
+
+pub fn SendGroupRequest.text(group_id: str, message: signalwire.formatting.SignalText) -> SendGroupRequest {
+    SendGroupRequest {
+        group_id: group_id.clone()
+        message: message.clone()
+        attachments: Vec.new<str>()
+        edit_timestamp_ms: .None
+        quote: .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct SendDmRequest {
+    pub recipient: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct RemoteDeleteRequest {
+    pub group_id: str
+    pub target_timestamp_ms: i64
+    pub author_account: str
+}
+
+@derive(Eq, Show)
+pub struct RpcRequest {
+    pub id: str
+    pub method: str
+    pub params_json: str
+    pub body_json: str
+    pub endpoint_path: str
+}
+
+priv fn push_json_field_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    std.json.push_str(mut out, value)
+}
+
+priv fn push_json_field_i64(mut out: std.bytes.Bytes, first: bool, key: str, value: i64) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    out.push_i64(value)
+}
+
+priv fn push_json_field_bool(mut out: std.bytes.Bytes, first: bool, key: str, value: bool) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn push_json_field_str_array(mut out: std.bytes.Bytes, first: bool, key: str, items: [str]) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    out.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(93u8)
+}
+
+pub fn build_rpc_envelope(request_id: str, method: str, params_json: str) -> RpcRequest {
+    let out = std.bytes.Bytes.with_capacity(96 + request_id.len() + method.len() + params_json.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    std.json.push_str(mut out, request_id)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    out.push_str(params_json)
+    out.push_byte(125u8)
+    let body_json = out.to_str() catch { _ => "{}" }
+    RpcRequest {
+        id: request_id.clone()
+        method: method.clone()
+        params_json: params_json.clone()
+        body_json
+        endpoint_path: RPC_ENDPOINT_PATH
+    }
+}
+
+pub fn build_list_accounts_request(request_id: str) -> RpcRequest {
+    build_rpc_envelope(request_id, "listAccounts", "{}")
+}
+
+pub fn build_send_group_request(
+    request_id: str
+    scope: signalwire.scope.SignalScope
+    current_account: str
+    disabled: bool
+    req: SendGroupRequest
+) -> RpcRequest fails { WireError } {
+    if !scope.has_group() {
+        fail .NoGroupSelected
+    }
+    if current_account.is_empty() {
+        fail .NoAccountSelected
+    }
+    if disabled || req.group_id != scope.group_id {
+        fail .InactiveDestination { reason: "Inactive destination" }
+    }
+    if !scope.account_selector.is_empty() && !std.text.eq_ignore_ascii_case(current_account, scope.account_selector) {
+        fail .InactiveDestination { reason: "Account selector mismatch" }
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + req.message.text.len())
+    out.push_byte(123u8)
+    push_json_field_str(mut out, true, "account", current_account)
+    push_json_field_str(mut out, false, "groupId", req.group_id)
+    push_json_field_str(mut out, false, "message", req.message.text)
+    if !req.message.styles.is_empty() {
+        let styles = req.message.wire_styles()
+        push_json_field_str_array(mut out, false, "textStyle", styles.view_of())
+    }
+    if !req.attachments.is_empty() {
+        push_json_field_str_array(mut out, false, "attachment", req.attachments.view_of())
+    }
+    if req.edit_timestamp_ms is .Some(edit_ts) {
+        if edit_ts > 0 {
+            push_json_field_i64(mut out, false, "editTimestamp", edit_ts)
+            push_json_field_bool(mut out, false, "noUrgent", true)
+        }
+    }
+    if req.quote is .Some(q) {
+        push_json_field_i64(mut out, false, "quoteTimestamp", q.timestamp_ms)
+        push_json_field_str(mut out, false, "quoteAuthor", q.author)
+        push_json_field_str(mut out, false, "quoteMessage", q.message)
+    }
+    out.push_byte(125u8)
+    let params_json = out.to_str() catch { _ => "{}" }
+    build_rpc_envelope(request_id, "send", params_json)
+}
+
+pub fn build_send_dm_request(
+    request_id: str
+    current_account: str
+    req: SendDmRequest
+) -> RpcRequest fails { WireError } {
+    if current_account.is_empty() {
+        fail .NoAccountSelected
+    }
+    if req.recipient.is_empty() {
+        fail .InactiveDestination { reason: "No recipient specified" }
+    }
+    let recipients = Vec.with_capacity<str>(1)
+    recipients.push(req.recipient.clone())
+    let clipped = signalwire.formatting.truncate_chars(req.message, signalwire.scope.MAX_ADMIN_REPLY_CHARS)
+    let out = std.bytes.Bytes.with_capacity(128 + clipped.len())
+    out.push_byte(123u8)
+    push_json_field_str(mut out, true, "account", current_account)
+    push_json_field_str_array(mut out, false, "recipient", recipients.view_of())
+    push_json_field_str(mut out, false, "message", clipped)
+    out.push_byte(125u8)
+    let params_json = out.to_str() catch { _ => "{}" }
+    build_rpc_envelope(request_id, "send", params_json)
+}
+
+pub fn build_remote_delete_request(
+    request_id: str
+    scope: signalwire.scope.SignalScope
+    current_account: str
+    disabled: bool
+    req: RemoteDeleteRequest
+    now_s: i64
+) -> RpcRequest fails { WireError } {
+    if disabled {
+        fail .InactiveDestination { reason: "Inactive destination" }
+    }
+    if current_account.is_empty() {
+        fail .NoAccountSelected
+    }
+    if !scope.has_group() || req.group_id != scope.group_id || current_account != req.author_account {
+        fail .ScopeChanged
+    }
+    if !scope.account_selector.is_empty() && !std.text.eq_ignore_ascii_case(current_account, scope.account_selector) {
+        fail .ScopeChanged
+    }
+    let .Some(valid_ts) = signalwire.scope.validate_delete_timestamp(req.target_timestamp_ms, now_s) else {
+        fail .InvalidDeleteTarget
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte(123u8)
+    push_json_field_str(mut out, true, "account", current_account)
+    push_json_field_str(mut out, false, "groupId", req.group_id)
+    push_json_field_i64(mut out, false, "targetTimestamp", valid_ts)
+    out.push_byte(125u8)
+    let params_json = out.to_str() catch { _ => "{}" }
+    build_rpc_envelope(request_id, "remoteDelete", params_json)
+}
+
+pub fn parse_rpc_response_bytes_for(bytes: [u8], status: u64, expected_id: Option<str>) -> str fails { WireError } {
+    if status != 200 {
+        fail .HttpStatus { status }
+    }
+    if bytes.len() > MAX_RPC_RESPONSE_BYTES {
+        fail .ResponseTooLarge { len: bytes.len(), limit: MAX_RPC_RESPONSE_BYTES }
+    }
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        _ => fail .MalformedJson { detail: "Malformed Signal RPC JSON" }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail .MalformedResponse { detail: "Malformed Signal RPC response" }
+    }
+    if expected_id is .Some(want) {
+        let .Some(id_node) = root.get("id") else {
+            fail .ResponseIdMismatch { expected: want.clone(), got: "" }
+        }
+        let .Some(got) = id_node.as_str() else {
+            fail .ResponseIdMismatch { expected: want.clone(), got: "" }
+        }
+        if got != want {
+            fail .ResponseIdMismatch { expected: want.clone(), got }
+        }
+    }
+    let error_node = root.get("error")
+    let result_node = root.get("result")
+    if error_node is .None {
+        if result_node is .None {
+            fail .MalformedResponse { detail: "Malformed Signal RPC response" }
+        }
+    }
+    if error_node is .Some(err) {
+        let code: Option<i64> = match err.get("code") {
+            .Some(code_node) => signalwire.receipt.strict_json_i64(code_node)
+            .None => .None
+        }
+        fail .RpcError { code, message: "Signal RPC error; inspect signal-cli service logs" }
+    }
+    match result_node {
+        .Some(res) => res.encode()
+        .None => "{}"
+    }
+}
+
+pub fn parse_rpc_response_bytes(bytes: [u8], status: u64) -> str fails { WireError } {
+    parse_rpc_response_bytes_for(bytes, status, .None)?
+}
+
+priv fn opt_non_empty_str(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(s) if !s.is_empty() => .Some(s)
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn parse_list_accounts_result(result_json: str) -> Vec<signalwire.scope.AccountInfo> fails { WireError } {
+    let doc = std.json.Doc.parse(result_json) catch {
+        _ => fail .MalformedJson { detail: "Malformed listAccounts result" }
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        fail .MalformedResponse { detail: "Expected listAccounts array" }
+    }
+    let out = Vec.new<signalwire.scope.AccountInfo>()
+    let it = root.elems()
+    loop {
+        let .Some(elem) = it.next(root) else { break }
+        if elem.is_object() {
+            out.push(signalwire.scope.AccountInfo {
+                number: opt_non_empty_str(elem, "number")
+                aci: opt_non_empty_str(elem, "aci")
+                uuid: opt_non_empty_str(elem, "uuid")
+            })
+        }
+        continue
+    }
+    out
+}
+
+pub fn resolve_single_account(accounts: [signalwire.scope.AccountInfo]) -> str fails { WireError } {
+    if accounts.len() != 1 {
+        fail .AccountAmbiguous { count: accounts.len() }
+    }
+    match accounts[0].primary_id() {
+        .Some(id) => id
+        .None => fail .CannotIdentifyAccount
+    }
+}
+
+pub fn parse_receipt_response_for(bytes: [u8], status: u64, deletion: bool, expected_id: Option<str>) -> signalwire.receipt.DeliveryOutcome {
+    let result_json = try {
+        parse_rpc_response_bytes_for(bytes, status, expected_id)?
+    } catch {
+        WireError.HttpStatus { .. } => {
+            return signalwire.receipt.classify_transport_failure(true, "Signal HTTP error")
+        }
+        WireError.ResponseTooLarge { .. } => {
+            return signalwire.receipt.classify_transport_failure(true, "Signal RPC response too large")
+        }
+        WireError.MalformedJson { detail } => {
+            return signalwire.receipt.classify_transport_failure(true, detail)
+        }
+        WireError.MalformedResponse { detail } => {
+            return signalwire.receipt.classify_transport_failure(true, detail)
+        }
+        WireError.ResponseIdMismatch { .. } => {
+            return signalwire.receipt.classify_transport_failure(true, "Signal RPC response ID mismatch")
+        }
+        WireError.RpcError { message, .. } => {
+            return signalwire.receipt.classify_transport_failure(true, message)
+        }
+        _ => {
+            return signalwire.receipt.classify_transport_failure(true, "Signal RPC error")
+        }
+    }
+    signalwire.receipt.classify_receipt_json(result_json, deletion)
+}
+
+pub fn parse_receipt_response(bytes: [u8], status: u64, deletion: bool) -> signalwire.receipt.DeliveryOutcome {
+    parse_receipt_response_for(bytes, status, deletion, .None)
+}
+
+@derive(Eq, Show)
+pub struct RawHttpResponse {
+    pub status: u64
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum TransportOutcome {
+    Response(RawHttpResponse)
+    ConnectFailed(str)
+    Timeout(str)
+}
+
+pub service SignalTransport {
+    fn post_rpc(url: str, body_json: str) -> TransportOutcome
+}
+
+pub fn endpoint_url(base_url: str) -> str {
+    let trimmed = if base_url.ends_with("/") {
+        base_url[0..base_url.len() - 1].clone()
+    } else {
+        base_url.clone()
+    }
+    "$trimmed$RPC_ENDPOINT_PATH"
+}
+
+pub fn call_list_accounts(signal_url: str, request_id: str) -> Vec<signalwire.scope.AccountInfo> needs { SignalTransport } fails { WireError } {
+    let req = build_list_accounts_request(request_id)
+    match SignalTransport.post_rpc(endpoint_url(signal_url), req.body_json) {
+        .Response(resp) => {
+            let result_json = parse_rpc_response_bytes_for(resp.body.view_of(), resp.status, .Some(request_id.clone()))?
+            parse_list_accounts_result(result_json)?
+        }
+        .ConnectFailed(detail) => fail .ConnectFailed { detail }
+        .Timeout(detail) => fail .Timeout { detail }
+    }
+}
+
+priv fn dispatch_receipt_rpc(signal_url: str, request_id: str, body_json: str, deletion: bool) -> signalwire.receipt.DeliveryOutcome needs { SignalTransport } {
+    match SignalTransport.post_rpc(endpoint_url(signal_url), body_json) {
+        .Response(resp) => parse_receipt_response_for(resp.body.view_of(), resp.status, deletion, .Some(request_id.clone()))
+        .ConnectFailed(detail) => signalwire.receipt.classify_transport_failure(false, detail)
+        .Timeout(detail) => signalwire.receipt.classify_transport_failure(true, detail)
+    }
+}
+
+pub fn call_send_group(
+    signal_url: str
+    request_id: str
+    scope: signalwire.scope.SignalScope
+    current_account: str
+    disabled: bool
+    req: SendGroupRequest
+) -> signalwire.receipt.DeliveryOutcome needs { SignalTransport } {
+    let rpc_req = try {
+        build_send_group_request(request_id, scope, current_account, disabled, req)?
+    } catch {
+        WireError.InactiveDestination { reason } => return .NotSent { reason }
+        WireError.NoGroupSelected => return .NotSent { reason: "No group selected" }
+        WireError.NoAccountSelected => return .NotSent { reason: "No account selected" }
+        _ => return .NotSent { reason: "Send blocked before reaching Signal" }
+    }
+    dispatch_receipt_rpc(signal_url, request_id, rpc_req.body_json, false)
+}
+
+pub fn call_send_dm(
+    signal_url: str
+    request_id: str
+    current_account: str
+    req: SendDmRequest
+) -> signalwire.receipt.DeliveryOutcome needs { SignalTransport } {
+    let rpc_req = try {
+        build_send_dm_request(request_id, current_account, req)?
+    } catch {
+        WireError.NoAccountSelected => return .NotSent { reason: "No account selected" }
+        WireError.InactiveDestination { reason } => return .NotSent { reason }
+        _ => return .NotSent { reason: "DM blocked before reaching Signal" }
+    }
+    dispatch_receipt_rpc(signal_url, request_id, rpc_req.body_json, false)
+}
+
+pub fn call_remote_delete(
+    signal_url: str
+    request_id: str
+    scope: signalwire.scope.SignalScope
+    current_account: str
+    disabled: bool
+    req: RemoteDeleteRequest
+    now_s: i64
+) -> signalwire.receipt.DeliveryOutcome needs { SignalTransport } {
+    let rpc_req = try {
+        build_remote_delete_request(request_id, scope, current_account, disabled, req, now_s)?
+    } catch {
+        WireError.InactiveDestination { reason } => return .NotSent { reason }
+        WireError.NoAccountSelected => return .NotSent { reason: "No account selected" }
+        WireError.ScopeChanged => return .NotSent { reason: "Signal account or group changed" }
+        WireError.InvalidDeleteTarget => return .NotSent { reason: "Deletion target expired" }
+        _ => return .NotSent { reason: "Deletion blocked before reaching Signal" }
+    }
+    dispatch_receipt_rpc(signal_url, request_id, rpc_req.body_json, true)
+}
+
+@derive(Eq, Show)
+pub struct CommandReplyResult {
+    pub delivery: signalwire.receipt.DeliveryOutcome
+    pub cleanup: signalwire.receipt.ReplyCleanupDecision
+    pub sent_message: signalwire.formatting.SignalText
+}
+
+pub fn call_send_command_reply(
+    signal_url: str
+    request_id: str
+    scope: signalwire.scope.SignalScope
+    current_account: str
+    disabled: bool
+    command: str
+    reply: signalwire.formatting.SignalText
+    cleanup_enabled: bool
+    scope_unchanged: bool
+    now_s: i64
+) -> CommandReplyResult needs { SignalTransport } {
+    let apply_cleanup = cleanup_enabled && !signalwire.formatting.keeps_reply(command)
+    let outgoing = if apply_cleanup {
+        reply.with_cleanup_hint(signalwire.formatting.REPLY_TTL_SECONDS)
+    } else {
+        reply.clone()
+    }
+    let delivery = call_send_group(
+        signal_url
+        request_id
+        scope
+        current_account
+        disabled
+        SendGroupRequest.text(scope.group_id, outgoing.clone())
+    )
+    let cleanup = signalwire.receipt.decide_reply_cleanup(
+        delivery
+        command
+        apply_cleanup
+        scope_unchanged
+        now_s
+        signalwire.formatting.REPLY_TTL_SECONDS
+    )
+    CommandReplyResult { delivery, cleanup, sent_message: outgoing }
+}

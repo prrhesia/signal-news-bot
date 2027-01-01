@@ -1,0 +1,73 @@
+namespace intake
+
+pub fn parse_opml(data: [u8], options: ParseOptions) -> Vec<OpmlFeed> fails { IntakeError } {
+    if data.len() > options.max_opml_bytes {
+        fail IntakeError.TooLarge
+    }
+    let doc: XmlDoc = xml_parse(data, options.max_opml_bytes, options)?
+    if !std.text.eq_ignore_ascii_case(doc.nodes[doc.root].local, "opml") {
+        fail IntakeError.InvalidOpml
+    }
+    let out: Vec<OpmlFeed> = []
+    let index_by_url: std.SecureMap<str, u64> = std.SecureMap.with_key(intake_default_sip_key())
+    let stack: Vec<u64> = []
+    stack.push(doc.root)
+    loop {
+        if stack.is_empty() {
+            break
+        }
+        let cur: u64 = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if !doc.nodes[cur].is_text && std.text.eq_ignore_ascii_case(doc.nodes[cur].local, "outline") {
+            let xml_url_raw: str = xml_attr_ci(doc, cur, "xmlUrl") ?? ""
+            let url: str = xml_url_raw.trim()
+            if !url.is_empty() {
+                if !is_public_url(url) || url.contains("#") || url.len() > DEFAULT_MAX_URL_BYTES {
+                    fail IntakeError.UnsafeUrl
+                }
+                let raw_title: str = match xml_attr_ci(doc, cur, "title") {
+                    .Some(t) if !t.trim().is_empty() => t
+                    _ => match xml_attr_ci(doc, cur, "text") {
+                        .Some(t) if !t.trim().is_empty() => t
+                        _ => url.clone()
+                    }
+                }
+                let title: str = truncate_chars(raw_title, DEFAULT_MAX_OPML_TITLE_CHARS)
+                match index_by_url.get_view_str(url) {
+                    .Some(pos) => {
+                        out[pos].title = title
+                    }
+                    .None => {
+                        if out.len() >= options.max_opml_feeds {
+                            fail IntakeError.OpmlCountOutOfRange
+                        }
+                        let pos: u64 = out.len()
+                        out.push(OpmlFeed { url: url.clone(), title })
+                        index_by_url.insert(url, pos)
+                    }
+                }
+            }
+        }
+        let children: Vec<u64> = []
+        loop (c: u64 = doc.nodes[cur].first_child) {
+            if c == XML_NONE {
+                break
+            }
+            if !doc.nodes[c].is_text {
+                children.push(c)
+            }
+            continue(doc.nodes[c].next_sibling)
+        }
+        loop (i: u64 = children.len()) {
+            if i == 0 {
+                break
+            }
+            stack.push(children[i - 1])
+            continue(i - 1)
+        }
+    }
+    if out.is_empty() {
+        fail IntakeError.OpmlCountOutOfRange
+    }
+    out
+}

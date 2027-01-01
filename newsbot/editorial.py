@@ -7,6 +7,7 @@ from collections import Counter
 from decimal import Decimal
 from functools import lru_cache
 from heapq import nlargest
+from operator import itemgetter
 
 LOOKBACK = 7 * 86400
 STORY_CAP = 2500
@@ -128,7 +129,7 @@ def terms(value):
     return cached_terms(value) if len(value) <= 1800 else parse_terms(value)
 
 
-@lru_cache(maxsize=1024)
+@lru_cache(maxsize=4096)
 def cached_terms(value):
     return parse_terms(value)
 
@@ -209,7 +210,7 @@ def recent_stories(store, config, now=None, *, delivery=False):
     return stories
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=2048)
 def story_vocabulary(title, summary, body):
     return title | summary | body
 
@@ -246,7 +247,7 @@ def story_ranks(item, stories, summary=""):
 
 
 def best_stories(matches, limit=RELATED_POSTS, *, key=None):
-    return [m[2:] for m in nlargest(limit, matches, key=key or (lambda m: m[:2]))]
+    return [m[2:] for m in nlargest(limit, matches, key=key or itemgetter(0, 1))]
 
 
 def related(item, stories, limit=RELATED_POSTS, summary=""):

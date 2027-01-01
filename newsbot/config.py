@@ -4,6 +4,8 @@ import os
 import secrets
 from pathlib import Path
 
+from .custom import chat_url
+
 
 DEFAULTS = {
     "focus": "",
@@ -86,10 +88,16 @@ def validate_models(models):
             raise ValueError("Model aliases must be unique and cannot be 'auto'.")
         names.add(name)
         provider, model = m.get("provider"), m.get("model")
-        if provider not in {"groq", "openrouter", "cloudflare", "gemini", "nvidia", "sambanova", "requesty", "zai"}:
-            raise ValueError("Supported providers: groq, openrouter, cloudflare, gemini, nvidia, sambanova, requesty, zai.")
-        if not isinstance(model, str) or not model or len(model) > 150:
+        if provider not in {"groq", "openrouter", "cloudflare", "gemini", "nvidia", "sambanova", "requesty", "zai", "tokenrouter", "kilo", "custom"}:
+            raise ValueError("Supported providers: groq, openrouter, cloudflare, gemini, nvidia, sambanova, requesty, zai, tokenrouter, kilo, custom.")
+        if not isinstance(model, str) or not model or len(model) > 150 or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in model):
             raise ValueError("A model ID is required.")
+        if provider == "tokenrouter" and model != "deepseek/deepseek-v4.1-flash-1214-free":
+            raise ValueError("Use deepseek/deepseek-v4.1-flash-1214-free on TokenRouter.")
+        if provider == "kilo" and (m.get("key") or not model.endswith(":free") or
+                                   model.lower().startswith("nvidia/") or not all(c.isascii() and (c.isalnum() or c in "-_./") for c in model[:-5])
+                                   or model[:-5].count("/") != 1 or any(part in {"", ".", ".."} for part in model[:-5].split("/"))):
+            raise ValueError("Use a specific non-NVIDIA Kilo vendor/model:free ID and leave the key blank.")
         if provider == "openrouter" and not (model.endswith(":free") or model == "openrouter/free"):
             raise ValueError("Only OpenRouter :free models or openrouter/free are permitted.")
         if provider == "requesty" and model not in REQUESTY_MODELS:
@@ -104,6 +112,18 @@ def validate_models(models):
                 raise ValueError("Cloudflare account ID must be 32 hexadecimal characters.")
         if not isinstance(m.get("key", ""), str):
             raise ValueError("API key must be text.")
+        key = m.get("key", "")
+        if len(key) > 4096 or any(not "!" <= ch <= "~" for ch in key):
+            raise ValueError("Invalid provider credential format.")
+        priority = m.get("priority", 100)
+        if type(priority) is not int or not 1 <= priority <= 999:
+            raise ValueError("Priority must be between 1 and 999.")
+        if provider == "custom":
+            url = chat_url(m.get("base_url"))
+            if len(key) < 8 or key in url or key in model or key in name:
+                raise ValueError("Enter a dedicated API key of at least 8 characters in the key field only.")
+            if m.get("enabled", True) and m.get("allow_custom") is not True:
+                raise ValueError("Confirm custom provider data sharing and possible charges before enabling.")
         cap = m.get("daily_requests", 200)
         if type(cap) is not int or not 1 <= cap <= 100000:
             raise ValueError("daily_requests must be between 1 and 100000.")

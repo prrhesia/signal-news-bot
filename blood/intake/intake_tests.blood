@@ -1,0 +1,396 @@
+namespace intake
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "public url and ssrf blocking" {
+    assert is_public_url("https://example.com/rss")
+    assert is_public_url("http://example.com:80/feed.xml")
+    assert is_public_url("https://example.com:443/feed.xml")
+    assert is_public_url("https://93.184.216.34/rss")
+    assert is_public_url("https://[2606:2800:220:1:248:1893:25c8:1946]/rss")
+
+    assert !is_public_url("http://127.0.0.1/rss")
+    assert !is_public_url("http://127.1/rss")
+    assert !is_public_url("http://2130706433/rss")
+    assert !is_public_url("http://0x7f000001/rss")
+    assert !is_public_url("http://0177.0.0.1/rss")
+    assert !is_public_url("http://10.0.0.1/rss")
+    assert !is_public_url("http://172.16.0.1/rss")
+    assert !is_public_url("http://192.168.1.1/rss")
+    assert !is_public_url("http://100.64.0.1/rss")
+    assert !is_public_url("http://169.254.169.254/latest/meta-data/")
+    assert !is_public_url("http://0.0.0.0/rss")
+    assert !is_public_url("http://224.0.0.1/rss")
+    assert !is_public_url("http://[::1]/")
+    assert !is_public_url("http://[::]/")
+    assert !is_public_url("http://[::ffff:127.0.0.1]/")
+    assert !is_public_url("http://[::ffff:7f00:0001]/")
+    assert !is_public_url("http://[fe80::1]/")
+    assert !is_public_url("http://[fc00::1]/")
+    assert !is_public_url("http://[fd12:3456::1]/")
+    assert !is_public_url("http://[ff02::1]/")
+    assert !is_public_url("http://[2001:db8::1]/")
+    assert !is_public_url("http://[64:ff9b::127.0.0.1]/")
+    assert !is_public_url("http://[2002:7f00:0001::]/")
+    assert !is_public_url("http://[fe80::1%25eth0]/")
+    assert !is_public_url("file:///etc/passwd")
+    assert !is_public_url("ftp://example.com/rss")
+    assert !is_public_url("https://user:password@example.com/rss")
+    assert !is_public_url("https://user@example.com/rss")
+    assert !is_public_url("https://example.com:8080/rss")
+    assert !is_public_url("http://localhost/")
+    assert !is_public_url("http://localhost./")
+    assert !is_public_url("http://printer.local/rss")
+    assert !is_public_url("http://sub.localhost/rss")
+    assert !is_public_url("https://evil.com\\@127.0.0.1/rss")
+}
+
+test "signalled feed url blocks secrets fragments whitespace and length" {
+    assert is_signalled_feed_url("https://social.example/openai/rss")
+    assert is_signalled_feed_url("https://example.com/feed?page=2&lang=en")
+    assert !is_signalled_feed_url("https://example.com/feed#frag")
+    assert !is_signalled_feed_url("https://example.com/feed#")
+    assert !is_signalled_feed_url("https://example.com/feed?api_key=abc")
+    assert !is_signalled_feed_url("https://example.com/feed?ACCESS-TOKEN=abc")
+    assert !is_signalled_feed_url("https://example.com/feed?X-Amz-Signature=abc")
+    assert !is_signalled_feed_url("https://example.com/feed?x-goog-credential=abc")
+    assert !is_signalled_feed_url("https://example.com/feed?session_id=abc")
+    assert !is_signalled_feed_url("https://example.com/with space")
+    assert !is_signalled_feed_url("https://example.com/with\ttab")
+    let long_url: str = "https://example.com/"
+    for _ in 0..1800 {
+        long_url.push("a")
+    }
+    assert !is_signalled_feed_url(long_url)
+}
+
+test "canonical url strips tracking params and fragment and lowercases host" {
+    assert canonical_url("https://EXAMPLE.com/story?a=1&utm_source=x&UTM_MEDIUM=rss&fbclid=y&gclid=z#top") == "https://example.com/story?a=1"
+    assert canonical_url("https://EXAMPLE.com:443/path?utm_campaign=1#m") == "https://example.com/path"
+    assert canonical_url("http://EXAMPLE.com:80/path?flag") == "http://example.com/path?flag="
+}
+
+test "nitter status extraction and own status checks" {
+    let base: str = "https://social.example/author/status/42"
+    let .Some(st) = extract_nitter_status("https://social.example/author/status/42/") else {
+        assert false
+        return
+    }
+    assert st.host == "social.example"
+    assert st.handle == "author"
+    assert st.status_id == "42"
+    assert st.url == base
+    assert is_own_status_url("https://social.example/author/status/42", base)
+    assert is_own_status_url("https://social.example/renamed/status/42/", base)
+    assert !is_own_status_url("https://social.example/author/status/43", base)
+    assert !is_own_status_url("https://other.example/author/status/42", base)
+    assert !is_own_status_url("http://social.example/author/status/42", base)
+    assert is_own_status_url("https://social.example/author/status/42", "http://social.example/author/status/42")
+    assert extract_nitter_status("https://social.example/author/status/42/photo/1") is .None
+    assert extract_nitter_status("https://social.example/author/status/abc") is .None
+    assert extract_nitter_status("https://social.example/author/status/42#m") is .None
+    assert is_same_host_nitter_status("https://social.example/author/status/42", "https://social.example/author/rss") is .Some(_)
+    assert is_same_host_nitter_status("https://other.example/author/status/42", "https://social.example/author/rss") is .None
+}
+
+test "date parser handles rfc3339 rfc2822 and iso dates" {
+    assert parse_feed_timestamp("1970-01-01T00:00:00Z") == .Some(0)
+    assert parse_feed_timestamp("2026-12-31T12:00:00Z") == .Some(1798718400)
+    assert parse_feed_timestamp("2026-12-31T07:00:00-05:00") == .Some(1798718400)
+    assert parse_feed_timestamp("Thu, 31 Dec 2026 12:00:00 GMT") == .Some(1798718400)
+    assert parse_feed_timestamp("Thu, 31 Dec 2026 07:00:00 EST") == .Some(1798718400)
+    assert parse_feed_timestamp("31 Dec 26 12:00:00 +0000") == .Some(1798718400)
+    assert parse_feed_timestamp("2026-12-31") == .Some(1798675200)
+    assert parse_feed_timestamp("2026-02-30T00:00:00Z") is .None
+    assert parse_feed_timestamp("not-a-date") is .None
+    assert parse_feed_timestamp("éééééééééééé") is .None
+}
+
+test "xml rejects doctype entities unknown entity depth node attr and size limits" {
+    let opts = ParseOptions.default()
+    let xxe: str = "<!DOCTYPE x [<!ENTITY a SYSTEM \"file:///etc/passwd\">]><opml><outline text=\"&a;\"/></opml>"
+    let r_xxe = try parse_opml(bytes_of(xxe), opts)
+    assert r_xxe is .Err(.UnsafeXml)
+
+    let ent: str = "<rss version=\"2.0\"><channel><title>&lol;</title></channel></rss>"
+    let r_ent = try parse_feed(bytes_of(ent), "https://example.com/rss", opts)
+    assert r_ent is .Err(.UnsafeXml)
+
+    let tiny = ParseOptions { max_feed_bytes: 32, ..opts }
+    let r_size = try parse_feed(bytes_of("<rss version=\"2.0\"><channel><title>Big enough</title></channel></rss>"), "https://example.com/rss", tiny)
+    assert r_size is .Err(.TooLarge)
+
+    let shallow = ParseOptions { max_xml_depth: 2, ..opts }
+    let r_depth = try parse_feed(bytes_of("<rss><channel><item><title>x</title></item></channel></rss>"), "https://example.com/rss", shallow)
+    assert r_depth is .Err(.DepthLimit)
+
+    let few_nodes = ParseOptions { max_xml_nodes: 3, ..opts }
+    let r_nodes = try parse_feed(bytes_of("<rss><channel><title>x</title></channel></rss>"), "https://example.com/rss", few_nodes)
+    assert r_nodes is .Err(.NodeLimit)
+
+    let few_attrs = ParseOptions { max_xml_attrs: 1, ..opts }
+    let r_attrs = try parse_feed(bytes_of("<rss version=\"2.0\" extra=\"1\"><channel/></rss>"), "https://example.com/rss", few_attrs)
+    assert r_attrs is .Err(.AttributeLimit)
+
+    let bad_enc: str = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><rss><channel/></rss>"
+    let r_enc = try parse_feed(bytes_of(bad_enc), "https://example.com/rss", opts)
+    assert r_enc is .Err(.InvalidUtf8)
+
+    let dup_attr: str = "<rss version=\"2.0\" version=\"2.0\"><channel/></rss>"
+    let r_dup = try parse_feed(bytes_of(dup_attr), "https://example.com/rss", opts)
+    assert r_dup is .Err(.MalformedXml)
+
+    let cdata_utf8: str = "<rss><channel><title>ééééééé</title></channel></rss>"
+    let r_utf8 = try parse_feed(bytes_of(cdata_utf8), "https://example.com/rss", opts)
+    assert r_utf8 is .Ok(_)
+
+    let bad_cdata_prefix: str = "<rss><channel><title><![ééééééé</title></channel></rss>"
+    let r_bad_cd = try parse_feed(bytes_of(bad_cdata_prefix), "https://example.com/rss", opts)
+    assert r_bad_cd is .Err(.UnsafeXml)
+
+    let invalid_utf8: [u8; 3] = [0xFF, 0xFE, 0xFD]
+    let r_bad_u = try parse_feed(invalid_utf8, "https://example.com/rss", opts)
+    assert r_bad_u is .Err(.InvalidUtf8)
+
+    let bom_feed: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    let body: Vec<u8> = bytes_of("<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel><title>BOM Feed</title></channel></rss>")
+    for i in 0..body.len() {
+        bom_feed.push(body[i])
+    }
+    let parsed_bom = parse_feed(bom_feed, "https://example.com/rss", opts)?
+    assert parsed_bom.title == "BOM Feed"
+}
+
+test "opml nested import dedup and security" {
+    let opts = ParseOptions.default()
+    let xml: str = "<opml version=\"2.0\"><body><outline text=\"AI\"><outline xmlUrl=\"https://example.com/rss\" text=\"News\"/><outline xmlUrl=\"https://example.com/rss\" title=\"AI News\"/><outline text=\"Sub\"><outline xmlUrl=\"https://nitter.example/ai/rss\" title=\"AI X\"/></outline></outline></body></opml>"
+    let feeds = parse_opml(bytes_of(xml), opts)?
+    assert feeds.len() == 2
+    assert feeds[0].url == "https://example.com/rss"
+    assert feeds[0].title == "AI News"
+    assert feeds[1].url == "https://nitter.example/ai/rss"
+    assert feeds[1].title == "AI X"
+
+    let unsafe_opml: str = "<opml><outline xmlUrl=\"http://127.0.0.1/\"/></opml>"
+    assert (try parse_opml(bytes_of(unsafe_opml), opts)) is .Err(.UnsafeUrl)
+
+    let empty_opml: str = "<opml><body><outline text=\"Folder\"/></body></opml>"
+    assert (try parse_opml(bytes_of(empty_opml), opts)) is .Err(.OpmlCountOutOfRange)
+
+    let capped = ParseOptions { max_opml_feeds: 1, ..opts }
+    assert (try parse_opml(bytes_of(xml), capped)) is .Err(.OpmlCountOutOfRange)
+
+    let not_opml: str = "<rss version=\"2.0\"><channel/></rss>"
+    assert (try parse_opml(bytes_of(not_opml), opts)) is .Err(.InvalidOpml)
+}
+
+test "rss and atom parsing with media attribution and posters" {
+    let opts = ParseOptions.default()
+    let rss: str = "<rss version=\"2.0\" xmlns:media=\"http://search.yahoo.com/mrss/\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\"><channel><title>AI Wire</title><item><guid>g1</guid><title>Model release</title><link>https://example.com/p1?utm_source=feed#top</link><pubDate>Thu, 31 Dec 2026 12:00:00 GMT</pubDate><description>Short teaser</description><media:content url=\"https://cdn.example/shared-banner.jpg\" type=\"image/jpeg\"/><media:content url=\"https://cdn.example/unique-1.jpg\" type=\"image/jpeg\" width=\"800\" height=\"600\"/><media:content url=\"https://cdn.example/tiny.jpg\" type=\"image/jpeg\" width=\"50\" height=\"50\"/><media:content url=\"https://cdn.example/logo.png\" type=\"image/png\"/><media:content url=\"https://cdn.example/big.jpg\" type=\"image/jpeg\" fileSize=\"1000001\"/><content:encoded><![CDATA[<video><source src=\"/hls.mp4\" type=\"application/vnd.apple.mpegurl\"><source src=\"/media/eligible\" type=\"Video/MP4; codecs=avc1.42001E\"></video><blockquote><video src=\"/unrelated.mp4\"></video></blockquote>]]></content:encoded></item><item><guid>g2</guid><title>Benchmark report</title><link>/p2</link><description>Second item</description><media:content url=\"https://cdn.example/shared-banner.jpg\" type=\"image/jpeg\"/><media:thumbnail url=\"https://cdn.example/fallback-thumb.jpg\"/><enclosure url=\"/clips/demo.mp4\" type=\"video/mp4\" length=\"500000\"/></item><item><guid>g3</guid><title>Video clip</title><link>/p3</link><description><![CDATA[<img src=\"https://cdn.example/poster.jpg\"><video poster=\"https://cdn.example/poster.jpg\"><source src=\"/clips/clip3.mp4\" type=\"video/mp4\"></video>]]></description></item><item><guid>g4</guid><title>Extensionless MRSS</title><link>/p4</link><media:content url=\"https://cdn.example/vid/99\" medium=\"video\"/><media:content url=\"https://cdn.example/stream.m3u8\" medium=\"video\"/><media:content url=\"https://cdn.example/too-big.mp4\" medium=\"video\" fileSize=\"10000001\"/></item><item><guid>g5</guid><title>Thumb fallback</title><link>/p5</link><media:thumbnail url=\"https://cdn.example/only-thumb.jpg\"/></item></channel></rss>"
+    let feed = parse_feed(bytes_of(rss), "https://example.com/news/rss.xml", opts)?
+    assert feed.kind is .Rss
+    assert feed.title == "AI Wire"
+    assert feed.entries.len() == 5
+
+    assert feed.entries[0].url == "https://example.com/p1"
+    assert feed.entries[0].published == .Some(1798718400)
+    assert feed.entries[0].description == "Short teaser"
+    assert feed.entries[0].images.len() == 1
+    assert feed.entries[0].images[0] == "https://cdn.example/unique-1.jpg"
+    assert feed.entries[0].videos.len() == 1
+    assert feed.entries[0].videos[0] == "https://example.com/media/eligible"
+
+    assert feed.entries[1].url == "https://example.com/p2"
+    assert feed.entries[1].images.is_empty()
+    assert feed.entries[1].videos.len() == 1
+    assert feed.entries[1].videos[0] == "https://example.com/clips/demo.mp4"
+
+    assert feed.entries[2].images.is_empty()
+    assert feed.entries[2].videos.len() == 1
+    assert feed.entries[2].videos[0] == "https://example.com/clips/clip3.mp4"
+
+    assert feed.entries[3].videos.len() == 1
+    assert feed.entries[3].videos[0] == "https://cdn.example/vid/99"
+
+    assert feed.entries[4].images.len() == 1
+    assert feed.entries[4].images[0] == "https://cdn.example/only-thumb.jpg"
+
+    let atom: str = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Atom AI</title><entry><id>tag:ai:1</id><title>Atom Post</title><link rel=\"alternate\" href=\"/atom/1?fbclid=drop\"/><link rel=\"enclosure\" type=\"video/mp4\" href=\"/one\"/><link rel=\"enclosure\" type=\"audio/mp4\" href=\"/audio.mp4\"/><link rel=\"enclosure\" type=\"video/mp4\" href=\"http://127.0.0.1/unsafe.mp4\"/><author><name>Research Lab</name></author><updated>2026-12-31T12:00:00Z</updated><summary type=\"html\">&lt;p&gt;Hello &amp;amp; world&lt;/p&gt;</summary></entry></feed>"
+    let afeed = parse_feed(bytes_of(atom), "https://example.com/atom.xml", opts)?
+    assert afeed.kind is .Atom
+    assert afeed.title == "Atom AI"
+    assert afeed.entries.len() == 1
+    assert afeed.entries[0].guid == "tag:ai:1"
+    assert afeed.entries[0].url == "https://example.com/atom/1"
+    assert afeed.entries[0].author == "Research Lab"
+    assert afeed.entries[0].description == "Hello & world"
+    assert afeed.entries[0].published == .Some(1798718400)
+    assert afeed.entries[0].videos.len() == 1
+    assert afeed.entries[0].videos[0] == "https://example.com/one"
+}
+
+test "nitter gallery video thumbnail and own clip extraction" {
+    let opts = ParseOptions.default()
+    let rss_gallery: str = "<rss version=\"2.0\"><channel><title>Nitter</title><item><link>https://social.example/author/status/2</link><title>Restoration crews reach the west coast</title><description><![CDATA[<img src=\"/pic/a.jpg\"><img src=\"/pic/a-large.jpg\"><a href=\"/another/status/3\"><img src=\"/pic/card.jpg\"></a><blockquote><img src=\"/pic/quote.jpg\"></blockquote><img src=\"/pic/b.png\">]]></description></item></channel></rss>"
+    let gfeed = parse_feed(bytes_of(rss_gallery), "https://social.example/author/rss", opts)?
+    assert gfeed.entries.len() == 1
+    assert gfeed.entries[0].nitter_status is .Some(_)
+    assert gfeed.entries[0].images.len() == 3
+    assert gfeed.entries[0].images[0] == "https://social.example/pic/a.jpg"
+    assert gfeed.entries[0].images[1] == "https://social.example/pic/a-large.jpg"
+    assert gfeed.entries[0].images[2] == "https://social.example/pic/b.png"
+
+    let rss_video: str = "<rss version=\"2.0\"><channel><title>Nitter</title><item><link>https://social.example/author/status/42</link><title>A storm closes the terminal</title><description><![CDATA[<a href=\"/author/status/42#m\"><br>Video<br><img src=\"/pic/thumb.jpg\"></a>]]></description></item></channel></rss>"
+    let vfeed = parse_feed(bytes_of(rss_video), "https://social.example/author/rss", opts)?
+    assert vfeed.entries[0].images.is_empty()
+    assert vfeed.entries[0].videos.is_empty()
+    assert vfeed.entries[0].video_page == "https://social.example/author/status/42"
+
+    let rss_thumb: str = "<rss version=\"2.0\"><channel><title>Nitter</title><item><link>https://social.example/author/status/42</link><title>Ferry rescues boat crew</title><description><![CDATA[<a href=\"/author/status/42#m\"><img src=\"/pic/ext_tw_video_thumb%2F42.jpg\"></a><a href=\"/reader/status/43#m\"><img src=\"/pic/tweet_video_thumb%2F43.jpg\"></a>]]></description></item></channel></rss>"
+    let tfeed = parse_feed(bytes_of(rss_thumb), "https://social.example/author/rss", opts)?
+    assert tfeed.entries[0].images.is_empty()
+    assert tfeed.entries[0].video_page == "https://social.example/author/status/42"
+
+    let status_html: str = "<div class=\"main-tweet\"><div class=\"tweet-body\"><div class=\"quote\"><div class=\"attachments\"><video src=\"/quote.mp4\"></video></div></div><div class=\"attachments\"><a class=\"video-download\" href=\"/video/fixture/clip\">Download</a><video><source src=\"http://127.0.0.1/private\" type=\"video/mp4\"><source src=\"/sound.mp4\" type=\"audio/mp4\"><source src=\"/video/proxy-owned\" type=\"Video/MP4; codecs=avc1\"></video></div></div></div><div class=\"reply\"><div class=\"tweet-body\"><div class=\"attachments\"><video src=\"/reply.mp4\"></video></div></div></div>"
+    let clips = extract_own_nitter_clips(status_html, "https://social.example/author/status/42", opts)
+    assert clips.len() == 2
+    assert clips[0] == "https://social.example/video/fixture/clip"
+    assert clips[1] == "https://social.example/video/proxy-owned"
+}
+
+test "ingest baseline queued expired dedup and mirror claim protection" {
+    let opts = ParseOptions.default()
+    let now: i64 = 1798718400
+    let dedup = DedupIndex.new()
+    let base: str = "https://social.example/ai/rss"
+    let first_xml: str = "<rss version=\"2.0\"><channel><title>AI Feed</title><item><guid>id-1</guid><title>First post</title><link>https://social.example/alice/status/100</link><pubDate>Thu, 31 Dec 2026 11:00:00 GMT</pubDate><media:content xmlns:media=\"http://search.yahoo.com/mrss/\" url=\"https://cdn.example/banner.jpg\" type=\"image/jpeg\"/></item><item><guid>id-old</guid><title>Old post</title><link>https://social.example/alice/status/10</link><pubDate>Mon, 28 Dec 2026 00:00:00 GMT</pubDate></item><item><guid>id-future</guid><title>Future post</title><link>https://social.example/alice/status/11</link><pubDate>Thu, 31 Dec 2026 13:00:00 GMT</pubDate></item></channel></rss>"
+    let st0 = FeedState { feed_id: 7, initialized: false, fingerprint: "", last_base_url: "" }
+    let batch1 = ingest_feed(bytes_of(first_xml), base, st0, now, mut dedup, opts)?
+    assert !batch1.unchanged
+    assert batch1.counts.accepted == 3
+    assert batch1.counts.baseline == 1
+    assert batch1.counts.expired == 2
+    assert batch1.counts.queued == 0
+    assert batch1.items[0].state is .Baseline
+    assert batch1.items[1].state is .Expired
+    assert batch1.items[2].state is .Expired
+
+    let st1 = FeedState { feed_id: 7, initialized: true, fingerprint: batch1.fingerprint.clone(), last_base_url: base.clone() }
+    let same_batch = ingest_feed(bytes_of(first_xml), base, st1, now + 60, mut dedup, opts)?
+    assert same_batch.unchanged
+    assert same_batch.items.is_empty()
+
+    let second_xml: str = "<rss version=\"2.0\"><channel><title>AI Feed</title><item><guid>id-1</guid><title>First post</title><link>https://social.example/alice/status/100</link><pubDate>Thu, 31 Dec 2026 11:00:00 GMT</pubDate><media:content xmlns:media=\"http://search.yahoo.com/mrss/\" url=\"https://cdn.example/banner.jpg\" type=\"image/jpeg\"/></item><item><guid>id-1-renamed</guid><title>Same status ID via handle</title><link>https://social.example/bob/status/100</link><pubDate>Thu, 31 Dec 2026 11:05:00 GMT</pubDate></item><item><guid>id-dup-batch</guid><title>Dup A</title><link>https://social.example/alice/status/101?utm_source=a</link><pubDate>Thu, 31 Dec 2026 11:30:00 GMT</pubDate><media:content xmlns:media=\"http://search.yahoo.com/mrss/\" url=\"https://cdn.example/only-101.jpg\" type=\"image/jpeg\"/></item><item><guid>id-dup-batch-2</guid><title>Dup B</title><link>https://social.example/alice/status/101?utm_source=b</link><pubDate>Thu, 31 Dec 2026 11:30:00 GMT</pubDate><media:content xmlns:media=\"http://search.yahoo.com/mrss/\" url=\"https://cdn.example/only-101.jpg\" type=\"image/jpeg\"/></item><item><guid>id-2</guid><title>New post</title><link>https://social.example/alice/status/102</link><pubDate>Thu, 31 Dec 2026 11:45:00 GMT</pubDate><media:content xmlns:media=\"http://search.yahoo.com/mrss/\" url=\"https://cdn.example/banner.jpg\" type=\"image/jpeg\"/><media:content xmlns:media=\"http://search.yahoo.com/mrss/\" url=\"https://cdn.example/new-102.jpg\" type=\"image/jpeg\"/></item></channel></rss>"
+    let batch2 = ingest_feed(bytes_of(second_xml), base, st1, now + 60, mut dedup, opts)?
+    assert !batch2.unchanged
+    assert batch2.counts.skipped_duplicate_seen == 1
+    assert batch2.counts.skipped_duplicate_status == 1
+    assert batch2.counts.skipped_duplicate_batch == 1
+    assert batch2.counts.accepted == 2
+    assert batch2.counts.queued == 2
+    assert batch2.items[0].url == "https://social.example/alice/status/101"
+    assert batch2.items[0].images.len() == 1
+    assert batch2.items[0].images[0] == "https://cdn.example/only-101.jpg"
+    assert batch2.items[1].url == "https://social.example/alice/status/102"
+    assert batch2.items[1].images.len() == 1
+    assert batch2.items[1].images[0] == "https://cdn.example/new-102.jpg"
+    assert batch2.counts.dropped_ambiguous_images == 1
+
+    let partial_future: i64 = now + opts.seen_ttl_secs + 1
+    assert !dedup.is_seen(7, "id-1", "https://social.example/alice/status/100", partial_future)
+    dedup.prune_expired(partial_future)
+    assert dedup.len() == 6
+    let full_future: i64 = now + 60 + opts.seen_ttl_secs + 1
+    dedup.prune_expired(full_future)
+    assert dedup.len() == 0
+}
+
+test "plain text strips scripts styles entities and truncates utf8 safely" {
+    let html: str = "<div><script>alert(1)</script><style>.x{}</style><p>Hello &amp; <b>world</b>&mdash;caf&eacute;</p></div>"
+    assert plain_text(html, 50) == "Hello & world—caf&eacute;"
+    assert plain_text("<p>  alpha\n\tbeta   gamma  </p>", 12) == "alpha beta g"
+    assert truncate_chars("ééééé", 3) == "ééé"
+    assert is_generic_image_path("/static/site-logo.png")
+    assert is_generic_image_path("/assets/avatar_200.jpg")
+    assert !is_generic_image_path("/photos/catalog-release.jpg")
+}
+
+test "nitter inline quote exclusion and non-gallery multi-image omission" {
+    let opts = ParseOptions.default()
+    let html: str = "<a href=\"/user/status/123\">Video</a><blockquote><a href=\"/wrong.mp4\">Video</a></blockquote>"
+    let im = extract_inline_media(html, "https://example.org/user/status/123", "https://example.org/user/rss", opts)
+    assert im.video_page == "https://example.org/user/status/123"
+    assert im.videos.is_empty()
+
+    let two_ungrouped: str = "<p><img src=\"https://cdn.example/one.jpg\"></p><p><img src=\"https://cdn.example/two.jpg\"></p>"
+    let im2 = extract_inline_media(two_ungrouped, "https://example.org/post", "https://example.org/rss", opts)
+    assert im2.images.is_empty()
+
+    let article_figs: str = "<article><figure><img src=\"https://cdn.example/one.jpg\"></figure><figure><img src=\"https://cdn.example/two.jpg\"></figure></article>"
+    let im3 = extract_inline_media(article_figs, "https://example.org/post", "https://example.org/rss", opts)
+    assert im3.images.len() == 2
+}
+
+test "digest helpers match store sha256 format" {
+    let d1: str = digest_url("https://example.com/story")
+    let d2: str = digest_guid(7, "abc")
+    let d3: str = digest_nitter_status("Social.Example", "42")
+    let d4: str = digest_nitter_status("social.example", "42")
+    assert d1.len() == 64
+    assert d2.len() == 64
+    assert d3 == d4
+}
+
+test "first review security regressions" {
+    let opts = ParseOptions.default()
+    assert !is_public_url("http://localhost../rss")
+    assert !is_public_url("http://metadata/computeMetadata/v1/")
+    assert !is_public_url("http://service.internal/rss")
+    assert !is_public_url("http://router.home.arpa/rss")
+    assert !is_public_url("https://example.com/a\tb")
+    assert !is_public_url("https://example.com/a\nb")
+
+    assert !is_signalled_feed_url("https://example.com/rss?sig=abc")
+    assert !is_signalled_feed_url("https://example.com/rss?a=1;api_key=abc")
+    assert !is_signalled_feed_url("https://example.com/rss?client_secret=abc")
+    assert !is_signalled_feed_url("https://example.com/rss?oauth_token=abc")
+    assert !is_signalled_feed_url("https://example.com/rss?sv=2024&se=2026&sp=r")
+
+    assert (try parse_opml(bytes_of("<opml><outline xmlUrl=\"https://example.com/rss#frag\"/></opml>"), opts)) is .Err(.UnsafeUrl)
+
+    let bad_link_rss: str = "<rss version=\"2.0\"><channel><title>Bad Link</title><item><guid>u1</guid><title>Credential link</title><link>https://user:pass@example.com/news</link></item></channel></rss>"
+    let st0 = FeedState { feed_id: 9, initialized: false, fingerprint: "", last_base_url: "" }
+    let dedup = DedupIndex.new()
+    let b1 = ingest_feed(bytes_of(bad_link_rss), "https://example.com/rss", st0, 1798718400, mut dedup, opts)?
+    assert b1.items.is_empty()
+    assert b1.counts.skipped_invalid == 1
+
+    let bad_base_rss: str = "<rss version=\"2.0\"><channel><title>Bad Base</title><item xml:base=\"http://127.0.0.1/\"><guid>b1</guid><title>Unsafe base</title><link>/news/1</link></item></channel></rss>"
+    let b2 = ingest_feed(bytes_of(bad_base_rss), "https://example.com/rss", st0, 1798718400, mut dedup, opts)?
+    assert b2.items.is_empty()
+    assert b2.counts.skipped_invalid == 1
+
+    let hls_nitter: str = "<div class=\"main-tweet\"><div class=\"tweet-body\"><div class=\"attachments\"><a class=\"video-download\" href=\"/hls/live.m3u8\">HLS</a><a class=\"video-download\" href=\"/video/clip.webm\">WebM</a><a class=\"video-download\" href=\"/video/ok-proxy\">MP4</a></div></div></div>"
+    let clips = extract_own_nitter_clips(hls_nitter, "https://social.example/author/status/42", opts)
+    assert clips.len() == 1
+    assert clips[0] == "https://social.example/video/ok-proxy"
+
+    let non_img_mrss: str = "<rss version=\"2.0\" xmlns:media=\"http://search.yahoo.com/mrss/\"><channel><title>T</title><item><title>Item</title><link>https://example.com/1</link><media:content url=\"https://cdn.example/doc.pdf\"/><media:content url=\"https://cdn.example/clip.mp4\"/></item></channel></rss>"
+    let nf = parse_feed(bytes_of(non_img_mrss), "https://example.com/rss", opts)?
+    assert nf.entries[0].images.is_empty()
+
+    assert parse_feed_timestamp("2026-12-31 12:00:00 +02:00") == .Some(1798711200)
+    assert parse_feed_timestamp("1970-01-01T00:00:00+02:00") is .None
+    assert parse_feed_timestamp("2026-12-31T12:00:00+0:5:0:0") is .None
+
+    let signed_hex: str = "<rss version=\"2.0\"><channel><title>&#x+41;</title></channel></rss>"
+    assert (try parse_feed(bytes_of(signed_hex), "https://example.com/rss", opts)) is .Err(.MalformedXml)
+
+    let extreme = ParseOptions { max_age_hours: std.i64.MAX, seen_ttl_secs: std.i64.MAX, future_skew_secs: std.i64.MAX, ..opts }
+    let ok_rss: str = "<rss version=\"2.0\"><channel><title>Safe</title><item><guid>e1</guid><title>Entry</title><link>https://example.com/e1</link></item></channel></rss>"
+    let b_ext = ingest_feed(bytes_of(ok_rss), "https://example.com/rss", st0, 1798718400, mut dedup, extreme)?
+    assert b_ext.counts.accepted == 1
+    assert b_ext.items[0].state is .Baseline
+}

@@ -3,6 +3,7 @@
 import math
 import time
 
+from . import native
 from .formatting import SIGNAL_INLINE_BYTES, Message, duration_label, notice
 from .editorial import RECEIVED, sql_scope, metadata
 from .publishing import model_label
@@ -53,6 +54,7 @@ HELP_SECTIONS = [
         ("/feed add URL", "Check and subscribe to a public RSS/Atom URL; no old-post flood"),
         ("/feed remove ID", "Stop polling a feed; then /feed confirm. Posted history stays."),
         ("/feed instant ID on|off", "New headlines from one feed without AI; safe source link always shown"),
+        ("/watch 12 on|off", "Prioritize a feed every minute with AI rules intact · /watch 12 for results"),
         ("/refresh", "Refresh schedule and failure backoff"),
         ("/refresh 5m", "All feeds + new imports: every 5 minutes"),
         ("/refresh feed 12 10m", "Feed #12: every 10 minutes"),
@@ -103,6 +105,12 @@ def help_message(topic=""):
 def duration(value, units, low, high):
     if not 2 <= len(value) <= 11 or not value[:-1].isascii() or not value[:-1].isdigit() or value[-1] not in units:
         raise ValueError("Invalid duration")
+    kind = {("m", "h"): "queueage", ("s", "m", "h"): "refresh", ("d",): "retention"}.get(tuple(units))
+    if kind:
+        parsed = native.worker.call("U", dict(value=value, kind=kind, low=low, high=high))
+        if isinstance(parsed, dict) and parsed.get("valid") is True and type(parsed.get("value")) is int:
+            if low <= parsed["value"] <= high and parsed["value"] == int(value[:-1]) * units[value[-1]]:
+                return parsed["value"]
     result = int(value[:-1]) * units[value[-1]]
     if not low <= result <= high:
         raise ValueError("Duration out of range")
@@ -210,10 +218,12 @@ def feeds_message(store, arg):
     m = Message().line(title, "BOLD").line(stats)
     header_bytes = len((title + "\n" + stats + "\n").encode())
     used = header_bytes
-    for f in store.db.execute("SELECT id,title,interval,enabled,error,instant FROM feeds WHERE removed=0 ORDER BY id"):
+    for f in store.db.execute("SELECT id,title,interval,enabled,error,instant,priority FROM feeds WHERE removed=0 ORDER BY id"):
         icon = "⏸️" if not f["enabled"] else "⚠️" if f["error"] else "✅"
         title_text = " ".join(f["title"].split())[:105]
         row = f"{icon} {'⚡ ' if f['instant'] else ''}#{f['id']} · {title_text} · {duration_label(f['interval'])}"
+        if f["priority"]:
+            row += " · 📡 1m priority"
         if f["error"]:
             row += " · " + " ".join(f["error"].split())[:80]
         row_bytes = len(row.encode()) + 1
@@ -274,7 +284,7 @@ def operational_command(engine, name, arg, source):
         return notice("📊 One usage reply: /usage", "Use /usage details ALIAS for one model, or see all details in the dashboard.")
     if name == "/length":
         if arg:
-            if arg not in {"short", "normal", "detailed", "auto"}:
+            if native.setting("L", arg, {"short", "normal", "detailed", "auto"}) is None:
                 return notice("⚠️ Use /length short|normal|detailed|auto")
             engine.config.update(summary_length=arg)
         return notice("✍️ Summary length: " + c["summary_length"],
@@ -345,6 +355,45 @@ def operational_command(engine, name, arg, source):
         return m.line("No recent errors." if not rows else "More in dashboard · /feeds for feed errors", "ITALIC").build()
     if name == "/feeds":
         return feeds_message(store, arg)
+    if name == "/watch":
+        parsed = native.parse_watch(arg)
+        if parsed is None:
+            return notice("📡 Use /watch 12 on|off or /watch 12", "Find the feed ID in /feeds.")
+        feed_id, action = parsed
+        feed = store.one("SELECT * FROM feeds WHERE id=? AND removed=0", (feed_id,))
+        if not feed:
+            return notice("⚠️ Feed ID not found", "Use /feeds to see IDs.")
+        now = time.time()
+        if action != "status":
+            value = int(action == "on")
+            if value != feed["priority"]:
+                store.execute("""UPDATE feeds SET priority=?,next_poll=CASE WHEN error='' AND failures=0
+                    THEN MIN(next_poll,?) ELSE next_poll END WHERE id=?""", (value, now + (60 if value else feed["interval"]), feed_id))
+                feed["priority"] = value
+                engine.review_ready.set()
+        counts = store.one("""SELECT COUNT(*) AS total,
+            COUNT(CASE WHEN status='queued' THEN 1 END) AS queued,
+            COUNT(CASE WHEN status='skipped' AND reason LIKE '🎯%' THEN 1 END) AS focus,
+            COUNT(CASE WHEN status='skipped' THEN 1 END) AS skipped,
+            COUNT(CASE WHEN status='expired' THEN 1 END) AS expired,
+            COUNT(CASE WHEN status='preview' THEN 1 END) AS preview,
+            COUNT(CASE WHEN status IN ('outbox','sending') THEN 1 END) AS ready,
+            COUNT(CASE WHEN status='uncertain' THEN 1 END) AS uncertain,
+            COUNT(CASE WHEN status='sent' THEN 1 END) AS sent
+            FROM items WHERE feed_id=? AND discovered>=? AND status!='baseline'""", (feed_id, now-86400))
+        state = "1m priority" if feed["priority"] else duration_label(feed["interval"])
+        m = Message().line(f"📡 Feed #{feed_id} · {state}", "BOLD")
+        if not feed["enabled"]:
+            m.line("⏸️ Disabled")
+        elif feed["failures"] or feed["error"]:
+            m.line("⚠️ Feed failing · retry backoff preserved")
+        elif not feed["initialized"]:
+            m.line("⏳ Waiting for the initial baseline")
+        m.line(f"📥 Last 24h · {counts['total']} new · {counts['queued']} queued · {counts['sent']} sent")
+        m.line(f"🗂️ {counts['preview']} preview · {counts['ready']} pending delivery · {counts['uncertain']} uncertain")
+        m.line(f"⏭️ {counts['skipped']} skipped · {counts['focus']} marked off-focus · {counts['expired']} expired")
+        return m.line("⚡ Direct forwarding active" if feed["instant"] or c["emergency"] else
+                      "🎯 AI rules apply · check /focus, /exclude and /queue", "ITALIC").build()
     if name == "/refresh":
         if not arg:
             m = Message().line("🔄 Feed refresh schedule", "BOLD")

@@ -250,17 +250,22 @@ class Nexus(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.two.config.data["paused"])
 
     async def test_unchanged_rss_body_parsed_once(self):
-        from newsbot import feeds
+        from newsbot import feeds, native
 
         url = "https://example.org/rss"
         raw = b'<rss version="2.0"><channel><item><title>Report</title><link>https://example.org/post</link></item></channel></rss>'
         with (
             patch.object(feeds, "fetch_public", AsyncMock(return_value=(200, raw, {}, url))),
+            patch.object(feeds, "native_feed", wraps=feeds.native_feed) as native_parse,
             patch.object(feeds.feedparser, "parse", wraps=feeds.feedparser.parse) as parse,
         ):
             for i in range(3):
                 await self.one.feeds.poll(self.store.one("SELECT * FROM feeds"))
-            self.assertEqual(parse.call_count, 1)
+            target = native_parse if native.SERVICE.is_file() else parse
+            other = parse if native.SERVICE.is_file() else native_parse
+            self.assertEqual(target.call_count, 1)
+            if native.SERVICE.is_file():
+                self.assertEqual(other.call_count, 0)
             self.assertEqual(self.store.one("SELECT failures FROM feeds")["failures"], 0)
             await self.two.feeds.poll(self.two.store.one("SELECT * FROM feeds"))
-            self.assertEqual(parse.call_count, 2)
+            self.assertEqual(target.call_count, 2)

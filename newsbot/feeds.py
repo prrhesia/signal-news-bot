@@ -2,6 +2,7 @@ import asyncio
 import base64
 import calendar
 import hashlib
+import io
 import ipaddress
 import json
 import re
@@ -9,6 +10,8 @@ import socket
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
+from email.utils import parsedate_to_datetime
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
@@ -19,22 +22,38 @@ from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 from xml.etree.ElementTree import ParseError
 
+from . import native
+
 
 def public_ip(address):
     return address.is_global and not address.is_multicast
 
 
 def public_url(url):
+    if not isinstance(url, str) or not url or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return False
     try:
         p = urlsplit(url)
         if p.scheme not in {"https", "http"} or not p.hostname or p.username is not None or p.password is not None:
             return False
         if p.port not in {None, 80, 443}:
             return False
+        host = p.hostname.rstrip(".").lower()
+        if not host:
+            return False
         try:
-            return public_ip(ipaddress.ip_address(p.hostname))
+            return public_ip(ipaddress.ip_address(host))
         except ValueError:
-            return p.hostname.lower() != "localhost" and not p.hostname.lower().endswith((".local", ".localhost"))
+            labels = host.split(".")
+            if 1 <= len(labels) <= 4 and all(
+                part and (part.isascii() and part.isdigit()
+                          or part.startswith(("0x", "0X")) and len(part) > 2
+                          and all(c in "0123456789abcdefABCDEF" for c in part[2:]))
+                for part in labels
+            ):
+                return False
+            return ("." in host and host != "localhost"
+                    and not host.endswith((".local", ".localhost", ".internal", ".home.arpa")))
     except ValueError:
         return False
 
@@ -65,6 +84,81 @@ def canonical_url(url):
     query = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
              if not k.lower().startswith("utm_") and k.lower() not in {"fbclid", "gclid"}]
     return urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path, urlencode(query), ""))
+
+
+def simple_rss(data):
+    if (len(data) > 524288 or b"<rss " not in data[:128] or b"<guid" not in data
+            or b"<!" in data or b"xmlns" in data or b"encoding" in data[:128] or not data.isascii()):
+        return None
+    try:
+        root = ElementTree.fromstring(data, forbid_dtd=True)
+    except (ParseError, DefusedXmlException, ValueError, LookupError):
+        return None
+    if (root.tag != "rss" or root.attrib != {"version":"2.0"} or len(root) != 1
+            or root[0].tag != "channel" or root[0].attrib):
+        return None
+    entries = []
+    for item in root[0]:
+        if item.tag in {"title", "description", "link", "language", "lastBuildDate", "pubDate", "ttl", "generator"}:
+            if len(item) or item.attrib:
+                return None
+            continue
+        if item.tag != "item" or item.attrib or len(entries) >= 300:
+            return None
+        fields = {}
+        for part in item:
+            if (part.tag not in {"title", "guid", "link", "description", "pubDate"} or part.tag in fields
+                    or len(part) or (part.attrib and (part.tag != "guid" or part.attrib != {"isPermaLink":"false"}))):
+                return None
+            value = (part.text or "").strip()
+            if "<" in value or ">" in value or "&" in value or not value.isascii():
+                return None
+            fields[part.tag] = value
+        if not all(fields.get(k) for k in ("title", "link", "guid")) or not fields["link"].startswith(("https://", "http://")):
+            return None
+        entry = dict(title=fields["title"], link=fields["link"], id=fields["guid"], summary=fields.get("description", ""))
+        if "pubDate" in fields:
+            date = fields["pubDate"]
+            if not re.fullmatch(r"[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9:]{8} GMT", date):
+                return None
+            try:
+                entry["published_parsed"] = parsedate_to_datetime(date).utctimetuple()
+            except (ValueError, OverflowError, TypeError):
+                return None
+        entries.append(entry)
+    return SimpleNamespace(version="rss20", entries=entries) if entries else None
+
+
+NATIVE_ENTRY_TAG = re.compile(rb"<(?:item|entry)(?=[\s>/])", re.I)
+NATIVE_DATE_OPEN = re.compile(rb"<(?:pubDate|published|updated)(?=[\s>/])", re.I)
+NATIVE_DATE_TAG = re.compile(rb"<(?:pubDate|published|updated)(?:\s[^>]*)?>([^<]*)</", re.I)
+NATIVE_RFC2822 = re.compile(rb"^[A-Z][a-z]{2},\s+\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|[+-]\d{4})$")
+NATIVE_ISO8601 = re.compile(rb"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$")
+
+
+def native_feed(base, data):
+    head = data[:1024].lower()
+    if not native.SERVICE.is_file() or b"<!doctype" in head or b"<!entity" in head:
+        return None
+    expected = len(NATIVE_ENTRY_TAG.findall(data))
+    if expected == 0 or expected > 300:
+        return None
+    date_count = 0
+    for match in NATIVE_DATE_TAG.finditer(data):
+        date_count += 1
+        stamp = match.group(1).strip()
+        if stamp and not (NATIVE_RFC2822.match(stamp) or NATIVE_ISO8601.match(stamp)):
+            return None
+    if date_count != len(NATIVE_DATE_OPEN.findall(data)):
+        return None
+    items = native.ingest_feed(base, data, True, int(time.time()), 87600)
+    if not items or len(items) != expected:
+        return None
+    return SimpleNamespace(version="crimson", native_items=items)
+
+
+def parse_download(data):
+    return simple_rss(data) or feedparser.parse(io.BytesIO(data))
 
 
 def parse_opml(data):
@@ -132,14 +226,16 @@ STATUS_PATH = re.compile(r"/[A-Za-z0-9_]{1,60}/status/([0-9]{1,24})/?")
 
 
 def signalled_feed_url(url):
-    if len(url) > 1800 or not public_url(url) or any(c.isspace() for c in url):
+    if len(url) > 1800 or not public_url(url):
         return False
     parts = urlsplit(url)
-    secret_keys = {"key", "apikey", "accesskey", "token", "accesstoken", "authtoken",
-                   "password", "pass", "secret", "auth", "signature", "credential", "session", "sessionid", "sessionkey"}
+    secret_keys = {"key", "apikey", "accesskey", "awsaccesskeyid", "token", "accesstoken", "authtoken",
+                   "idtoken", "oauthtoken", "password", "pass", "secret", "clientsecret", "privatekey",
+                   "auth", "bearer", "jwt", "hmac", "sig", "sas", "sv", "se", "sp",
+                   "signature", "oauthsignature", "credential", "session", "sessionid", "sessionkey"}
     return not parts.fragment and not any(
         "".join(c for c in key.casefold() if c.isalnum()) in secret_keys or key.casefold().startswith(("x-amz-", "x-goog-"))
-        for key, _ in parse_qsl(parts.query, keep_blank_values=True))
+        for key, _ in parse_qsl(parts.query.replace(";", "&"), keep_blank_values=True))
 
 
 def image_candidate(candidate, base_url):
@@ -354,7 +450,7 @@ class FeedWorker:
         try:
             async with asyncio.timeout(25):
                 status, data, headers, base_url = await fetch_public(self.session, url, FEED_HEADERS, final_url=True)
-                parsed = await asyncio.to_thread(feedparser.parse, data)
+                parsed = await asyncio.to_thread(feedparser.parse, io.BytesIO(data))
             if status != 200 or not parsed.version or (parsed.bozo and not parsed.entries):
                 return "⚠️ The server did not return readable RSS or Atom."
             if not still_allowed():
@@ -369,7 +465,7 @@ class FeedWorker:
                 if not inserted.rowcount:
                     return f"ℹ️ Already subscribed as #{feed['id']}."
                 self.ingest(feed, parsed, headers, now, base_url)
-                self.store.db.execute("UPDATE feeds SET checked=?,next_poll=?+interval,failures=0,error='' WHERE id=?",
+                self.store.db.execute("UPDATE feeds SET checked=?,next_poll=?+CASE WHEN priority=1 THEN 60 ELSE interval END,failures=0,error='' WHERE id=?",
                                       (now, now, feed["id"]))
             return f"✅ Added feed #{feed['id']}. Existing entries won’t be posted."
         except aiohttp.ClientResponseError as exc:
@@ -385,7 +481,9 @@ class FeedWorker:
             if status == 304:
                 return None, response, base, previous
             digest = (base,hashlib.sha256(data).digest())
-            parsed = None if digest == previous else await asyncio.to_thread(feedparser.parse, data)
+            parsed = None if digest == previous else (
+                simple_rss(data) or native_feed(base, data)
+                or await asyncio.to_thread(feedparser.parse, io.BytesIO(data)))
             return parsed, response, base, digest
 
     async def poll(self, feed):
@@ -394,7 +492,6 @@ class FeedWorker:
             headers["If-None-Match"] = feed["etag"]
         if feed["modified"]:
             headers["If-Modified-Since"] = feed["modified"]
-        now = time.time()
         try:
             shared = getattr(self, "shared", None)
             identity = (feed["id"], feed.get("revision",0))
@@ -412,12 +509,17 @@ class FeedWorker:
                     return
                 with self.store.db:
                     self.ingest(feed, parsed, response_headers, time.time(), base_url)
-                if len(self.fingerprints)>=4096:
+                    now = time.time()
+                    self.store.db.execute("UPDATE feeds SET checked=?,next_poll=?+CASE WHEN priority=1 THEN 60 ELSE interval END,failures=0,error='' WHERE id=?",
+                                          (now, now, feed["id"]))
+                if len(self.fingerprints) >= 4096:
                     self.fingerprints.clear()
                 self.fingerprints[identity] = digest
+                return
             if not self.current(feed):
                 return
-            self.store.execute("UPDATE feeds SET checked=?,next_poll=?+interval,failures=0,error='' WHERE id=?",
+            now = time.time()
+            self.store.execute("UPDATE feeds SET checked=?,next_poll=?+CASE WHEN priority=1 THEN 60 ELSE interval END,failures=0,error='' WHERE id=?",
                                (now, now, feed["id"]))
         except Exception as exc:
             if not self.current(feed):
@@ -425,10 +527,47 @@ class FeedWorker:
             # Do not persist arbitrary exception strings containing URLs/credentials.
             error = f"HTTP {exc.status}" if isinstance(exc, aiohttp.ClientResponseError) else type(exc).__name__
             failures = feed["failures"] + 1
-            self.store.execute("UPDATE feeds SET checked=?,next_poll=?+MIN(3600,interval*?),failures=?,error=? WHERE id=?",
+            now = time.time()
+            self.store.execute("UPDATE feeds SET checked=?,next_poll=?+MAX(interval,MIN(3600,interval*?)),failures=?,error=? WHERE id=?",
                                 (now, now, 2 ** min(failures, 4), failures, error, feed["id"]))
 
+    def ingest_native(self, feed, items, response_headers, now):
+        inserts = []
+        images, videos = {}, {}
+        pending_urls = set()
+        cutoff = now - self.config.data["max_age_hours"] * 3600
+        for entry in items[:300]:
+            url = entry["url"]
+            title = entry["title"]
+            if not title or not public_url(url) or url in pending_urls:
+                continue
+            pending_urls.add(url)
+            guid = entry["id"][:2000]
+            if self.store.one("SELECT id FROM items WHERE url=? OR (feed_id=? AND guid=?) LIMIT 1", (url, feed["id"], guid)) or self.store.seen_article(feed["id"], guid, url):
+                continue
+            published = entry["published"]
+            state = "queued" if feed["initialized"] else "baseline"
+            if published < cutoff or published > now + 900:
+                state = "expired"
+            inserts.append((feed["id"], guid, url, title, entry["description"], published, now, state))
+            images[url] = [image for image in entry["images"][:MAX_IMAGES] if public_url(image)]
+            clips = [clip for clip in entry["videos"][:MAX_VIDEO_URLS] if signalled_feed_url(clip)]
+            page = entry["video_page"] if signalled_feed_url(entry["video_page"]) else ""
+            videos[url] = (clips, page)
+        c = self.config.data
+        setting = self.store.one("SELECT instant FROM feeds WHERE id=?", (feed["id"],))
+        route = ("emergency" if c["emergency"] else "instant" if setting and setting["instant"] else "") if c["group_id"] else ""
+        self.store.insert_items(inserts, images, transaction=False, route=route, videos=videos,
+                                rules=self.config.rules_key() if route else "", preview=c["mode"] == "preview")
+        self.store.db.execute("UPDATE feeds SET etag=?,modified=?,initialized=1 WHERE id=?",
+                              (response_headers.get("etag", ""), response_headers.get("last-modified", ""), feed["id"]))
+        if any(row[-1] == "queued" for row in inserts):
+            (self.delivery_ready if route else self.review_ready).set()
+
     def ingest(self, feed, parsed, response_headers, now, base_url):
+        if getattr(parsed, "version", "") == "crimson":
+            self.ingest_native(feed, parsed.native_items, response_headers, now)
+            return
         inserts = []
         pending_urls = set()
         images, videos = {}, {}
@@ -510,6 +649,7 @@ class FeedWorker:
         active = {}
         try:
             while True:
+                was_busy = bool(active)
                 for task in list(active):
                     if task.done():
                         task.result()
@@ -518,7 +658,7 @@ class FeedWorker:
                     await asyncio.sleep(3)
                     continue
                 busy = set(active.values())
-                due = self.store.rows("SELECT * FROM feeds WHERE enabled=1 AND next_poll<=? ORDER BY next_poll LIMIT 6", (time.time(),))
+                due = self.store.rows("SELECT * FROM feeds WHERE enabled=1 AND next_poll<=? ORDER BY next_poll - 15 * priority,id LIMIT 6", (time.time(),))
                 for feed in due:
                     if len(active) >= 5:
                         break
@@ -527,7 +667,7 @@ class FeedWorker:
                 if active:
                     await asyncio.wait(active, timeout=3, return_when=asyncio.FIRST_COMPLETED)
                 else:
-                    await asyncio.sleep(3)
+                    await asyncio.sleep(0.05 if was_busy else 3)
         finally:
             for task in active:
                 task.cancel()

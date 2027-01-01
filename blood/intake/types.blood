@@ -1,0 +1,512 @@
+namespace intake
+
+pub const DEFAULT_MAX_FEED_BYTES: u64 = 3_000_000
+pub const DEFAULT_MAX_OPML_BYTES: u64 = 3_000_000
+pub const DEFAULT_MAX_XML_DEPTH: u64 = 64
+pub const DEFAULT_MAX_XML_NODES: u64 = 50_000
+pub const DEFAULT_MAX_XML_ATTRS: u64 = 64
+pub const DEFAULT_MAX_TEXT_BYTES: u64 = 4_000_000
+pub const DEFAULT_MAX_ENTRIES: u64 = 300
+pub const DEFAULT_MAX_OPML_FEEDS: u64 = 3000
+pub const DEFAULT_MAX_SNIPPET_BYTES: u64 = 100_000
+pub const DEFAULT_MAX_HTML_NODES: u64 = 4000
+pub const DEFAULT_MAX_HTML_DEPTH: u64 = 64
+pub const DEFAULT_MAX_URL_BYTES: u64 = 1800
+pub const DEFAULT_MAX_TITLE_CHARS: u64 = 500
+pub const DEFAULT_MAX_FEED_TITLE_CHARS: u64 = 150
+pub const DEFAULT_MAX_OPML_TITLE_CHARS: u64 = 250
+pub const DEFAULT_MAX_DESC_CHARS: u64 = 1800
+pub const DEFAULT_MAX_GUID_CHARS: u64 = 2000
+pub const DEFAULT_MAX_AUTHOR_CHARS: u64 = 200
+pub const DEFAULT_MAX_IMAGES: u64 = 4
+pub const DEFAULT_MAX_VIDEO_URLS: u64 = 3
+pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 1_000_000
+pub const DEFAULT_MAX_VIDEO_BYTES: u64 = 10_000_000
+pub const DEFAULT_MIN_IMAGE_DIM: u64 = 100
+pub const DEFAULT_MAX_MEDIA_CANDIDATES: u64 = 12
+pub const DEFAULT_MAX_THUMBNAILS: u64 = 4
+pub const DEFAULT_MAX_CONTENT_BLOCKS: u64 = 2
+pub const DEFAULT_MAX_AGE_HOURS: i64 = 24
+pub const DEFAULT_FUTURE_SKEW_SECS: i64 = 900
+pub const DEFAULT_SEEN_TTL_SECS: i64 = 7_776_000
+
+@derive(Copy, Eq, Show)
+pub enum IntakeError {
+    TooLarge
+    InvalidUtf8
+    UnsafeXml
+    MalformedXml
+    DepthLimit
+    NodeLimit
+    AttributeLimit
+    TextLimit
+    NotAFeed
+    InvalidBaseUrl
+    InvalidOpml
+    UnsafeUrl
+    OpmlCountOutOfRange
+}
+
+@derive(Copy, Eq, Show)
+pub enum FeedKind {
+    Rss
+    Atom
+}
+
+@derive(Copy, Eq, Show)
+pub enum ItemState {
+    Baseline
+    Queued
+    Expired
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    Image
+    Video
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaReject {
+    InvalidUrl
+    UnsafeUrl
+    SecretUrl
+    Oversize
+    SmallDimension
+    GenericPath
+    BadMime
+    Sample
+    Poster
+    OtherLink
+    Quoted
+    Ambiguous
+    Duplicate
+    Limit
+}
+
+@derive(Eq, Show)
+pub struct ParseOptions {
+    pub max_feed_bytes: u64 = DEFAULT_MAX_FEED_BYTES
+    pub max_opml_bytes: u64 = DEFAULT_MAX_OPML_BYTES
+    pub max_xml_depth: u64 = DEFAULT_MAX_XML_DEPTH
+    pub max_xml_nodes: u64 = DEFAULT_MAX_XML_NODES
+    pub max_xml_attrs: u64 = DEFAULT_MAX_XML_ATTRS
+    pub max_text_bytes: u64 = DEFAULT_MAX_TEXT_BYTES
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES
+    pub max_opml_feeds: u64 = DEFAULT_MAX_OPML_FEEDS
+    pub max_snippet_bytes: u64 = DEFAULT_MAX_SNIPPET_BYTES
+    pub max_html_nodes: u64 = DEFAULT_MAX_HTML_NODES
+    pub max_html_depth: u64 = DEFAULT_MAX_HTML_DEPTH
+    pub max_images: u64 = DEFAULT_MAX_IMAGES
+    pub max_video_urls: u64 = DEFAULT_MAX_VIDEO_URLS
+    pub max_image_bytes: u64 = DEFAULT_MAX_IMAGE_BYTES
+    pub max_video_bytes: u64 = DEFAULT_MAX_VIDEO_BYTES
+    pub max_age_hours: i64 = DEFAULT_MAX_AGE_HOURS
+    pub future_skew_secs: i64 = DEFAULT_FUTURE_SKEW_SECS
+    pub seen_ttl_secs: i64 = DEFAULT_SEEN_TTL_SECS
+    pub dedup_nitter_status_id: bool = true
+}
+
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {}
+}
+
+@derive(Eq, Show)
+pub struct NitterStatus {
+    pub scheme: str
+    pub host: str
+    pub handle: str
+    pub status_id: str
+    pub url: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct MediaRejection {
+    pub kind: MediaKind
+    pub reason: MediaReject
+}
+
+pub struct ImageAttrs {
+    pub url: str
+    pub size: str = ""
+    pub width: str = ""
+    pub height: str = ""
+    pub base_url: str
+}
+
+@derive(Eq, Show)
+pub struct MediaCandidate {
+    pub kind: MediaKind
+    pub url: str
+    pub canonical: str
+    pub mime: str
+    pub size_bytes: Option<u64>
+    pub from_inline: bool
+}
+
+@derive(Eq, Show)
+pub struct InlineMedia {
+    pub images: Vec<str>
+    pub videos: Vec<str>
+    pub video_page: str
+    pub posters: Vec<str>
+    pub rejections: Vec<MediaRejection>
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub guid: str
+    pub url: str
+    pub title: str
+    pub description: str
+    pub author: str
+    pub published: Option<i64>
+    pub images: Vec<str>
+    pub videos: Vec<str>
+    pub video_page: str
+    pub nitter_status: Option<NitterStatus>
+    pub rejections: Vec<MediaRejection>
+}
+
+@derive(Eq, Show)
+pub struct Feed {
+    pub kind: FeedKind
+    pub title: str
+    pub link: str
+    pub base_url: str
+    pub fingerprint: str
+    pub entries: Vec<Entry>
+    pub truncated_entries: bool
+}
+
+@derive(Eq, Show)
+pub struct OpmlFeed {
+    pub url: str
+    pub title: str
+}
+
+@derive(Eq, Show)
+pub struct FeedState {
+    pub feed_id: u64
+    pub initialized: bool
+    pub fingerprint: str
+    pub last_base_url: str
+}
+
+@derive(Eq, Show)
+pub struct IngestItem {
+    pub feed_id: u64
+    pub guid: str
+    pub url: str
+    pub title: str
+    pub description: str
+    pub author: str
+    pub published: i64
+    pub discovered: i64
+    pub state: ItemState
+    pub images: Vec<str>
+    pub videos: Vec<str>
+    pub video_page: str
+    pub nitter_status: Option<NitterStatus>
+    pub rejections: Vec<MediaRejection>
+}
+
+@derive(Eq, Show)
+pub struct IngestCounts {
+    pub seen_entries: u64 = 0
+    pub accepted: u64 = 0
+    pub baseline: u64 = 0
+    pub queued: u64 = 0
+    pub expired: u64 = 0
+    pub skipped_invalid: u64 = 0
+    pub skipped_duplicate_batch: u64 = 0
+    pub skipped_duplicate_seen: u64 = 0
+    pub skipped_duplicate_status: u64 = 0
+    pub dropped_ambiguous_images: u64 = 0
+    pub dropped_ambiguous_videos: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct IngestBatch {
+    pub feed_kind: FeedKind
+    pub feed_title: str
+    pub fingerprint: str
+    pub unchanged: bool
+    pub items: Vec<IngestItem>
+    pub counts: IngestCounts
+}
+
+pub struct DedupIndex {
+    priv digests: std.SecureMap<str, i64>
+    priv key: std.crypto.SipKey
+}
+
+priv fn intake_default_sip_key() -> std.crypto.SipKey {
+    let raw: [u8; 16] = [
+        0x69, 0x6e, 0x74, 0x61, 0x6b, 0x65, 0x2d, 0x64,
+        0x65, 0x64, 0x75, 0x70, 0x2d, 0x76, 0x31, 0x00,
+    ]
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+pub fn DedupIndex.with_key(key: std.crypto.SipKey) -> DedupIndex {
+    DedupIndex {
+        digests: std.SecureMap.with_key(key)
+        key
+    }
+}
+
+pub fn DedupIndex.new() -> DedupIndex {
+    DedupIndex.with_key(intake_default_sip_key())
+}
+
+pub fn DedupIndex.len(idx: DedupIndex) -> u64 {
+    idx.digests.len()
+}
+
+pub fn digest_url(canonical: str) -> str {
+    let data: str = "url:$canonical"
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn digest_guid(feed_id: u64, guid: str) -> str {
+    let data: str = "guid:$feed_id:$guid"
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn digest_nitter_status(host: str, status_id: str) -> str {
+    let lower_host: str = std.text.ascii_lower_str(host)
+    let data: str = "nitter:$lower_host:$status_id"
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn DedupIndex.is_seen_digest(idx: DedupIndex, digest: str, now_unix: i64) -> bool {
+    match idx.digests.get_view_str(digest) {
+        .Some(exp) => exp > now_unix
+        .None => false
+    }
+}
+
+pub fn DedupIndex.is_seen(idx: DedupIndex, feed_id: u64, guid: str, canonical: str, now_unix: i64) -> bool {
+    if idx.is_seen_digest(digest_url(canonical), now_unix) {
+        return true
+    }
+    idx.is_seen_digest(digest_guid(feed_id, guid), now_unix)
+}
+
+pub fn DedupIndex.is_seen_status(idx: DedupIndex, status: NitterStatus, now_unix: i64) -> bool {
+    idx.is_seen_digest(digest_nitter_status(status.host, status.status_id), now_unix)
+}
+
+pub fn DedupIndex.record_digest(mut idx: DedupIndex, digest: str, expires_at: i64) {
+    match idx.digests.get_view_str(digest) {
+        .Some(existing) => {
+            if expires_at > existing {
+                idx.digests.insert(digest.clone(), expires_at)
+            }
+        }
+        .None => {
+            idx.digests.insert(digest.clone(), expires_at)
+        }
+    }
+}
+
+pub fn DedupIndex.record(mut idx: DedupIndex, feed_id: u64, guid: str, canonical: str, expires_at: i64) {
+    idx.record_digest(digest_url(canonical), expires_at)
+    idx.record_digest(digest_guid(feed_id, guid), expires_at)
+}
+
+pub fn DedupIndex.record_status(mut idx: DedupIndex, status: NitterStatus, expires_at: i64) {
+    idx.record_digest(digest_nitter_status(status.host, status.status_id), expires_at)
+}
+
+pub fn DedupIndex.prune_expired(mut idx: DedupIndex, now_unix: i64) {
+    idx.digests.retain { _, exp => exp > now_unix }
+}
+
+pub fn feed_fingerprint(data: [u8], base_url: str) -> str {
+    let mut_hash = std.crypto.Sha256.new()
+    mut_hash.update(base_url)
+    mut_hash.update(b"\x00")
+    mut_hash.update(data)
+    std.enc.hex_32(mut_hash.finish())
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 || s.is_empty() {
+        return ""
+    }
+    let len: u64 = s.len()
+    if len <= max_chars {
+        return s.clone()
+    }
+    loop (i: u64 = 0, count: u64 = 0) {
+        if i >= len {
+            break s.clone()
+        }
+        if count >= max_chars {
+            let cut: view str = s[0..i]
+            break cut.to_owned()
+        }
+        let d = std.text.decode_char(s, i)
+        continue(i + d.len, count + 1)
+    }
+}
+
+priv fn intake_is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0B || b == 0x0C
+}
+
+priv fn intake_is_ctrl_or_space(b: u8) -> bool {
+    b <= 0x20 || b == 0x7F
+}
+
+priv fn intake_has_unicode_space(s: str) -> bool {
+    let len: u64 = s.len()
+    loop (i: u64 = 0) {
+        if i >= len {
+            break false
+        }
+        let b: u8 = s.byte(i)
+        if b < 128 {
+            if intake_is_ctrl_or_space(b) {
+                break true
+            }
+            continue(i + 1)
+        }
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 {
+            break true
+        }
+        continue(i + d.len)
+    }
+}
+
+priv fn intake_collapse_ascii_space(s: str, limit: u64) -> str {
+    let out = std.text.Builder.with_capacity(if s.len() < limit { s.len() } else { limit })
+    let len: u64 = s.len()
+    loop (i: u64 = 0, pending_space: bool = false, started: bool = false, chars: u64 = 0) {
+        if i >= len || chars >= limit {
+            break
+        }
+        let b: u8 = s.byte(i)
+        if b < 128 {
+            if intake_is_space_byte(b) {
+                continue(i + 1, started, started, chars)
+            }
+            if pending_space {
+                if chars >= limit {
+                    break
+                }
+                out.push_byte(' ')
+                if chars + 1 >= limit {
+                    break
+                }
+                out.push_byte(b)
+                continue(i + 1, false, true, chars + 2)
+            }
+            out.push_byte(b)
+            continue(i + 1, false, true, chars + 1)
+        }
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 {
+            continue(i + d.len, started, started, chars)
+        }
+        let next_chars: u64 = if pending_space { chars + 2 } else { chars + 1 }
+        if pending_space {
+            if chars >= limit {
+                break
+            }
+            out.push_byte(' ')
+            if chars + 1 >= limit {
+                break
+            }
+        }
+        let piece: view str = s[i..i + d.len]
+        out.push_str(piece)
+        continue(i + d.len, false, true, next_chars)
+    }
+    out.finish()
+}
+
+priv fn intake_starts_with_ci(s: str, at: u64, needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if at > s.len() || nlen > s.len() - at {
+        return false
+    }
+    for i in 0..nlen {
+        if std.text.ascii_lower(s.byte(at + i)) != std.text.ascii_lower(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn intake_contains_ci(s: str, needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > s.len() {
+        return false
+    }
+    let limit: u64 = s.len() - nlen + 1
+    for i in 0..limit {
+        if intake_starts_with_ci(s, i, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn intake_has_class_token(class_attr: str, target: str) -> bool {
+    let len: u64 = class_attr.len()
+    loop (i: u64 = 0) {
+        let start: u64 = loop (j: u64 = i) {
+            if j >= len || !intake_is_space_byte(class_attr.byte(j)) {
+                break j
+            }
+            continue(j + 1)
+        }
+        if start >= len {
+            break false
+        }
+        let end: u64 = loop (j: u64 = start) {
+            if j >= len || intake_is_space_byte(class_attr.byte(j)) {
+                break j
+            }
+            continue(j + 1)
+        }
+        if end - start == target.len() && intake_starts_with_ci(class_attr, start, target) {
+            break true
+        }
+        continue(end)
+    }
+}
+
+priv fn intake_parse_decimal_u64(s: str, max_digits: u64) -> Option<u64> {
+    let len: u64 = s.len()
+    if len == 0 || len > max_digits {
+        return .None
+    }
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i >= len {
+            break .Some(acc)
+        }
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            break .None
+        }
+        let digit: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - digit) / 10 {
+            break .None
+        }
+        continue(i + 1, acc * 10 + digit)
+    }
+}
+
+priv fn intake_is_ascii_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}

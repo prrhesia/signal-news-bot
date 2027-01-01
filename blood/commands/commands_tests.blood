@@ -1,0 +1,232 @@
+namespace commands.tests
+
+test "parse_watch matches python controls exactly" {
+    let s1 = commands.parse_watch("12")
+    assert s1.valid && s1.id == 12 && s1.action == "status"
+
+    let s2 = commands.parse_watch("  000000000012 \t ON ")
+    assert s2.valid && s2.id == 12 && s2.action == "on"
+
+    let s3 = commands.parse_watch("42\nOff")
+    assert s3.valid && s3.id == 42 && s3.action == "off"
+
+    let s4 = commands.parse_watch("0")
+    assert s4.valid && s4.id == 0 && s4.action == "status"
+
+    let bad_len = commands.parse_watch("1234567890123")
+    assert !bad_len.valid && bad_len.id == 0 && bad_len.action == "invalid"
+
+    let bad_empty = commands.parse_watch("")
+    assert !bad_empty.valid && bad_empty.action == "invalid"
+
+    let bad_sign = commands.parse_watch("+12 on")
+    assert !bad_sign.valid && bad_sign.action == "invalid"
+
+    let bad_verb = commands.parse_watch("12 toggle")
+    assert !bad_verb.valid && bad_verb.action == "invalid"
+
+    let bad_extra = commands.parse_watch("12 on extra")
+    assert !bad_extra.valid && bad_extra.action == "invalid"
+
+    let bad_unicode = commands.parse_watch("12²")
+    assert !bad_unicode.valid && bad_unicode.action == "invalid"
+
+    let encoded = std.json.encode(s2)
+    let decoded = std.json.decode<commands.Watch>(encoded)?
+    assert decoded == s2
+}
+
+test "duration toggle numeric limit threshold mode length footer summary and page parsers" {
+    assert commands.parse_duration("5m", "refresh", 60, 86400) == commands.DurationValue { valid: true, value: 300 }
+    assert !commands.parse_duration("59s", "refresh", 60, 86400).valid
+    assert commands.parse_duration("1m", "queueage", 1, 1440) == commands.DurationValue { valid: true, value: 1 }
+    assert commands.parse_duration("24h", "queueage", 1, 1440) == commands.DurationValue { valid: true, value: 1440 }
+    assert !commands.parse_duration("9999999999d", "storymute", 60, 604800).valid
+    assert commands.parse_duration("30s", "purge", 1, 86400) == commands.DurationValue { valid: true, value: 30 }
+
+    assert commands.parse_toggle("") == commands.ToggleArg { valid: true, has_value: false, enabled: false }
+    assert commands.parse_toggle("on") == commands.ToggleArg { valid: true, has_value: true, enabled: true }
+    assert !commands.parse_toggle("true").valid
+
+    assert commands.parse_numeric_toggle("min 75", "min", 0, 100) == commands.NumericToggle { valid: true, mode: "set", enabled: false, value: 75 }
+    assert !commands.parse_numeric_toggle("min  75", "min", 0, 100).valid
+    assert !commands.parse_numeric_toggle("weight 11", "weight", 1, 10).valid
+    assert commands.parse_numeric_toggle("on", "weight", 1, 10) == commands.NumericToggle { valid: true, mode: "toggle", enabled: true, value: 0 }
+
+    assert commands.parse_limit("300") == commands.LimitArg { valid: true, has_value: true, value: 300 }
+    assert !commands.parse_limit("0").valid
+    assert !commands.parse_limit("301").valid
+    assert commands.parse_threshold("0") == commands.ThresholdArg { valid: true, has_value: true, value: 0 }
+    assert !commands.parse_threshold("101").valid
+    assert commands.parse_mode("live") == commands.ModeArg { valid: true, has_value: true, mode: "live" }
+    assert !commands.parse_mode("auto").valid
+    assert commands.parse_length("detailed") == commands.LengthArg { valid: true, has_value: true, length: "detailed" }
+    assert !commands.parse_length("long").valid
+    assert commands.parse_footer("hourly on") == commands.FooterArg { valid: true, mode: "set", field: "hourly", enabled: true }
+    assert !commands.parse_footer("quota off").valid
+    assert commands.parse_summary("") == commands.SummaryArg { valid: true, hours: 24 }
+    assert !commands.parse_summary("169").valid
+    assert commands.parse_page("", 5) == commands.PageArg { valid: true, page: 1 }
+    assert !commands.parse_page("0", 5).valid
+}
+
+test "feed refresh retention cleanup storymute and purge parsers" {
+    let fi = commands.parse_feed_command("instant 12 on")
+    assert fi.valid && fi.action == "instant" && fi.id == 12 && fi.has_enabled && fi.enabled
+    assert commands.parse_feed_command("add https://example.org/rss").url == "https://example.org/rss"
+    assert commands.parse_feed_command("remove 9").id == 9
+    assert commands.parse_feed_command("confirm").valid
+    assert !commands.parse_feed_command("confirm extra").valid
+
+    assert commands.parse_refresh("now").mode == "now"
+    assert commands.parse_refresh("feed 12 10m") == commands.RefreshArg { valid: true, mode: "feed", feed_id: 12, interval_seconds: 600 }
+    assert !commands.parse_refresh("feed 12 10s").valid
+
+    assert commands.parse_retention("articles 7d") == commands.RetentionArg { valid: true, mode: "set", field: "articles", days: 7 }
+    assert commands.parse_retention("history 3650d") == commands.RetentionArg { valid: true, mode: "set", field: "history", days: 3650 }
+    assert !commands.parse_retention("articles 366d").valid
+
+    assert commands.parse_cleanup("preview").action == "preview"
+    assert !commands.parse_cleanup("now").valid
+
+    let sme = commands.parse_storymute("edit 123 2h")
+    assert sme.valid && sme.action == "edit" && sme.id == 123 && sme.seconds == 7200
+    assert commands.parse_storymute("list 2").page == 2
+    assert !commands.parse_storymute("list 0").valid
+    assert !commands.parse_storymute("edit 123 10d").valid
+    assert commands.parse_storymute("remove 99").action == "remove"
+
+    assert commands.parse_purge("status").action == "status"
+    assert commands.parse_purge("confirm").action == "confirm"
+    assert commands.parse_purge("2h") == commands.PurgeArg { valid: true, action: "preview", window_seconds: 7200 }
+    assert !commands.parse_purge("25h").valid
+}
+
+test "permissions confirmation windows moderation helpers and json roundtrip" {
+    let cmd = commands.parse_command("/rapemode on")
+    assert cmd.canonical_name == "/emergency" && !cmd.keep_reply
+    assert commands.should_keep_reply("/SUMMARY 12")
+    assert commands.should_keep_reply("/why")
+    assert commands.is_admin_group_command("watch")
+    assert !commands.is_admin_group_command("purge")
+    assert commands.admin_requires_confirm("  MODE   Live ")
+    assert commands.admin_requires_confirm("feed confirm")
+    assert !commands.admin_requires_confirm("pause")
+
+    assert !commands.is_post_visible("queued")
+    assert !commands.is_post_visible("unconfirmed")
+    assert commands.is_post_visible("skipped")
+    assert commands.weighted_feedback(100, 3) == 10
+    assert commands.weighted_feedback(-100, 3) == -10
+    assert commands.weighted_feedback(std.i64.MIN, 2) == -10
+    assert commands.weighted_feedback(2, 3) == 6
+
+    assert commands.validate_delete_target("1790000000000", 1790000000).valid
+    assert !commands.validate_delete_target("1790000000001", 1790000000).valid
+    assert !commands.validate_delete_target("1789913600000", 1790000000).valid
+
+    assert commands.check_purge_confirm("g1", "a1", "bot", "u1", 1000, "g1", "a1", "bot", "u1", 1300).valid
+    assert !commands.check_purge_confirm("g1", "a1", "bot", "u1", 1000, "g1", "a1", "bot", "u1", 1301).valid
+    assert commands.check_purge_confirm("g1", "a1", "bot", "u1", 1000, "g1", "a1", "bot", "u2", 1050).reason == "sender_mismatch"
+    assert commands.check_purge_confirm("g1", "a1", "bot", "", 1000, "g1", "a1", "bot", "", 1050).reason == "sender_mismatch"
+    assert !commands.check_cleanup_confirm(1000, 7, 30, 8, 30, 1050).valid
+    assert commands.check_feed_confirm("g1", "a1", "u1", 1000, 1, "g1", "a1", "u1", 1, 1050).valid
+    assert !commands.check_feed_confirm("g1", "a1", "u1", 1000, 1, "g1", "a1", "u1", 2, 1050).valid
+    assert commands.check_feed_confirm("g1", "a1", "u1", 1000, 1, "g1", "a1", "u2", 1, 1050).reason == "sender_mismatch"
+    assert commands.check_feed_confirm("g1", "a1", "", 1000, 1, "g1", "a1", "", 1, 1050).reason == "sender_mismatch"
+    assert commands.check_feed_confirm("", "a1", "u1", 1000, 1, "", "a1", "u1", 1, 1050).reason == "scope_mismatch"
+
+    let web_purge = commands.PermissionInput {
+        command: "/purge 30m", sender: "web", group_id: "g1", configured_group: "g1"
+        maintenance: false, group_enabled: true, group_removed: false, members_enabled: false
+        is_reaction: false, admin_dm_authorized: false, is_dm: false
+    }
+    assert !commands.check_command_permission(web_purge).allowed
+    assert commands.check_command_permission(web_purge).reason == "group_only"
+
+    let member_off_rx = commands.PermissionInput {
+        command: "/_reaction", sender: "u1", group_id: "g1", configured_group: "g1"
+        maintenance: false, group_enabled: true, group_removed: false, members_enabled: false
+        is_reaction: true, admin_dm_authorized: false, is_dm: false
+    }
+    assert commands.check_command_permission(member_off_rx).allowed
+
+    let member_off_cmd = commands.PermissionInput {
+        command: "/pause", sender: "u1", group_id: "g1", configured_group: "g1"
+        maintenance: false, group_enabled: true, group_removed: false, members_enabled: false
+        is_reaction: false, admin_dm_authorized: false, is_dm: false
+    }
+    assert commands.check_command_permission(member_off_cmd).reason == "members_disabled"
+
+    let admin_override = commands.PermissionInput {
+        command: "/pause", sender: "admin:G1", group_id: "g1", configured_group: "g1"
+        maintenance: false, group_enabled: true, group_removed: false, members_enabled: false
+        is_reaction: false, admin_dm_authorized: false, is_dm: false
+    }
+    assert commands.check_command_permission(admin_override).allowed
+
+    let member_empty_group = commands.PermissionInput {
+        command: "/pause", sender: "u1", group_id: "", configured_group: "g1"
+        maintenance: false, group_enabled: true, group_removed: false, members_enabled: true
+        is_reaction: false, admin_dm_authorized: false, is_dm: false
+    }
+    assert !commands.check_command_permission(member_empty_group).allowed
+    assert commands.check_command_permission(member_empty_group).reason == "group_only"
+
+    let admin_empty_group = commands.PermissionInput {
+        command: "/status", sender: "admin:G1", group_id: "", configured_group: "g1"
+        maintenance: false, group_enabled: true, group_removed: false, members_enabled: false
+        is_reaction: false, admin_dm_authorized: false, is_dm: false
+    }
+    assert !commands.check_command_permission(admin_empty_group).allowed
+    assert commands.check_command_permission(admin_empty_group).reason == "group_only"
+
+    let web_empty_status = commands.PermissionInput {
+        command: "/status", sender: "web", group_id: "", configured_group: "g1"
+        maintenance: false, group_enabled: true, group_removed: false, members_enabled: false
+        is_reaction: false, admin_dm_authorized: false, is_dm: false
+    }
+    assert commands.check_command_permission(web_empty_status).allowed
+
+    let web_empty_why = commands.PermissionInput {
+        command: "/why", sender: "web", group_id: "", configured_group: ""
+        maintenance: false, group_enabled: true, group_removed: false, members_enabled: false
+        is_reaction: false, admin_dm_authorized: false, is_dm: false
+    }
+    assert !commands.check_command_permission(web_empty_why).allowed
+    assert commands.check_command_permission(web_empty_why).reason == "group_only"
+}
+
+test "multibyte unicode and control whitespace safety across command parsers" {
+    assert !commands.parse_duration("5é", "refresh", 60, 86400).valid
+    assert !commands.parse_duration("10🕒", "purge", 1, 86400).valid
+    assert !commands.parse_duration("5μ", "queueage", 1, 1440).valid
+    assert !commands.parse_duration("5ｄ", "retention", 1, 365).valid
+    assert !commands.parse_duration("²m", "refresh", 60, 86400).valid
+    assert !commands.parse_duration("é", "refresh", 60, 86400).valid
+    assert !commands.parse_duration("١٠m", "refresh", 60, 86400).valid
+    assert !commands.parse_refresh("5é").valid
+    assert !commands.parse_refresh("feed 12 10🕒").valid
+    assert !commands.parse_purge("30é").valid
+    assert !commands.parse_storymute("edit 12 2é").valid
+    assert !commands.parse_retention("articles 7é").valid
+
+    let ws_ctrl = commands.parse_watch("12\u{001f}on")
+    assert ws_ctrl.valid && ws_ctrl.id == 12 && ws_ctrl.action == "on"
+    let ws_nbsp = commands.parse_watch("\u{00a0}42\u{2003}OFF\u{3000}")
+    assert ws_nbsp.valid && ws_nbsp.id == 42 && ws_nbsp.action == "off"
+    assert !commands.parse_watch("12\u{200b}on").valid
+    assert !commands.parse_watch("١٢ on").valid
+    assert !commands.parse_numeric_toggle("min 7é", "min", 0, 100).valid
+    assert !commands.parse_footer("hourly 🔎").valid
+    assert !commands.parse_limit("1é").valid
+    assert !commands.parse_threshold("5é").valid
+    assert !commands.parse_summary("1é").valid
+    assert !commands.parse_page("1é", 5).valid
+    assert !commands.parse_feed_command("remove 1é").valid
+    assert !commands.validate_delete_target("179000000000é", 1790000000).valid
+    let cmd_emoji = commands.parse_command("/focus 🔎 Track outages")
+    assert cmd_emoji.name == "/focus" && cmd_emoji.arg == "🔎 Track outages"
+    assert !commands.should_keep_reply("/summaryé 12")
+    assert !commands.admin_requires_confirm("mode liveé")
+}

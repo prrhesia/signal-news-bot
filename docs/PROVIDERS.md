@@ -1,5 +1,7 @@
 # AI providers and free-tier limits
 
+See [Crimson 1.2.1](CRIMSON.md) for watched feeds, native ranking and optional providers. Existing Debian 13 JVM installations should use the [Crimson upgrade guide](CRIMSON-UPGRADE.md).
+
 Start with **Groq + Cloudflare + OpenRouter**. No models are downloaded to your VPS.
 Keys stay in the private configuration file and are never shown in Signal commands.
 Public RSS text, your focus, and recent bot-generated headlines are sent to the
@@ -10,6 +12,15 @@ OpenRouter to zero-priced routes, limits Cloudflare and Z.ai to approved model I
 and checks Requesty's live zero-price catalog. These controls do not prevent a
 provider billing an account you upgraded to paid. Do not enable top-ups or a paid
 gateway policy. Free quotas change; none are infinite.
+
+## Custom providers
+
+In **G1 → AI models → Add another model**, choose **Custom · OpenAI-compatible**. Give it a unique alias and exact model ID. Use a public HTTPS DNS name with the full API base (including any version path) or the full Chat Completions URL. For example, `https://api.example.com/v1` becomes `https://api.example.com/v1/chat/completions`. Use a dedicated bearer key of at least eight characters. Never put secrets in URLs, aliases or IDs. Changing the endpoint requires entering a key again.
+
+1. Set a small daily attempt cap and leave **Enabled** off. Save, reopen the alias and choose **Test saved endpoint**. This makes one potentially billable synthetic request even while paused. It uses saved settings, counts against the cap and sends no Signal message. The CLI equivalent is `sudo newsbotctl test-ai ALIAS`.
+2. The service must accept OpenAI-style messages and max_tokens and return a JSON decision in choices[0].message.content. Turn off JSON mode if the service rejects response_format. Native Responses, Messages and other protocols require a compatible gateway. Private hosts, redirects, embedded credentials, query parameters and fragments are blocked.
+3. Review charges and data handling before checking consent and enabling. All groups can use enabled providers for automatic selection, fallback, summaries and web details. Editorial inputs can include focus, exclusions, feed text, previous bot posts and web excerpts. Custom routes have no free-price guarantee. A request cap is not a spending limit.
+4. The preferred alias goes first. Lower priority numbers go earlier in automatic and fallback order, with ties in saved order. The default is 100. Aliases on one custom hostname share cooldowns and a daily provider budget equal to the highest enabled cap. Keys remain separate. Existing aliases and default order are unchanged.
 
 ## Recommended signups
 

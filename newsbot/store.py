@@ -5,6 +5,7 @@ import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 
+from . import native
 from .editorial import sql_scope
 
 
@@ -91,7 +92,7 @@ class Store:
         if "requeued_at" not in columns:
             self.db.execute("ALTER TABLE items ADD COLUMN requeued_at REAL")
         feed_columns = {r[1] for r in self.db.execute("PRAGMA table_info(feeds)")}
-        for name in ("removed", "revision", "instant"):
+        for name in ("removed", "revision", "instant", "priority"):
             if name not in feed_columns:
                 self.db.execute(f"ALTER TABLE feeds ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
         edit_columns = {r[1] for r in self.db.execute("PRAGMA table_info(footer_edits)")}
@@ -174,7 +175,7 @@ class Store:
 
     def remove_feed(self, feed_id):
         with self.db:
-            n = self.db.execute("UPDATE feeds SET removed=1,enabled=0,instant=0,revision=revision+1 WHERE id=? AND removed=0", (feed_id,)).rowcount
+            n = self.db.execute("UPDATE feeds SET removed=1,enabled=0,instant=0,priority=0,revision=revision+1 WHERE id=? AND removed=0", (feed_id,)).rowcount
             if n:
                 self.db.execute("""UPDATE items SET status='skipped',reason='Feed removed'
                     WHERE feed_id=? AND status IN ('queued','preview','outbox')""", (feed_id,))
@@ -186,7 +187,30 @@ class Store:
         self.execute("""UPDATE items SET status='queued',route='',summary='',rules='',reason='Awaiting editorial review',
                       requeued_at=? WHERE status='outbox' AND route=?""" + condition, (time.time(), *params))
 
+    def review_batch(self, limit, now, aging_seconds=120):
+        if native.SERVICE.is_file():
+            choices = self.rows("""SELECT i.id,i.published,i.discovered,COALESCE(i.requeued_at,i.discovered) waiting_since,
+                f.priority watched FROM items i JOIN feeds f ON f.id=i.feed_id
+                WHERE i.status='queued' AND f.removed=0 AND f.enabled=1 LIMIT 129""")
+            ids = native.select_ids(choices, limit, now, aging_seconds)
+            if ids == []:
+                return []
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                selected = self.rows(f"""SELECT i.*,f.title AS feed_title,f.priority AS watched FROM items i
+                    JOIN feeds f ON f.id=i.feed_id WHERE i.status='queued' AND f.removed=0 AND f.enabled=1
+                    AND i.id IN ({placeholders})""", ids)
+                indexed = {r["id"]: r for r in selected}
+                return [indexed[key] for key in ids if key in indexed]
+        return self.rows("""SELECT i.*,f.title AS feed_title,f.priority AS watched FROM items i JOIN feeds f ON f.id=i.feed_id
+            WHERE i.status='queued' AND f.removed=0 AND f.enabled=1
+            ORDER BY CASE WHEN COALESCE(i.requeued_at,i.discovered)<=? THEN 2 ELSE f.priority END DESC,
+            CASE WHEN COALESCE(i.requeued_at,i.discovered)<=? THEN COALESCE(i.requeued_at,i.discovered) END,
+            i.published DESC,i.discovered DESC,i.id DESC LIMIT ?""", (now-aging_seconds, now-aging_seconds, limit))
+
     def expire_queue(self, config, now):
+        self.execute("UPDATE items SET status='expired' WHERE status='queued' AND published<?",
+                     (now - config["max_age_hours"] * 3600,))
         self.execute("""UPDATE items SET status='expired',reason='AI queue time limit reached'
                       WHERE status='queued' AND COALESCE(requeued_at,discovered)<=?""",
                      (now - 60 * config["queue_minutes"],))

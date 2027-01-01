@@ -90,6 +90,7 @@ case "$command" in
     stop_services
     trap start_services EXIT
     snapshot_data before-rollback
+    trap - EXIT
     restore_snapshot "$TARGET"
     start_services
     ready_check

@@ -1,0 +1,211 @@
+namespace editor
+
+priv fn sample_row(score: i64, shift: i64) -> Row {
+    Row { importance: score, shift, post: true, on_focus: true, excluded: false, duplicate: false }
+}
+
+test "threshold and clamping match a direct reference" {
+    for score in 0..101u64 {
+        for step in 0..21u64 {
+            let shift = step.to_i64() - 10
+            let value = std.num.max(0i64, std.num.min(100i64, score.to_i64() + shift))
+            let row = sample_row(score.to_i64(), shift)
+            assert eligible(row, value)
+            assert !eligible(row, value + 1)
+        }
+    }
+}
+
+test "flags veto even at zero threshold" {
+    let row = sample_row(100, 10)
+    row.post = false
+    assert !eligible(row, 0)
+    row.post = true
+    row.on_focus = false
+    assert !eligible(row, 0)
+    row.on_focus = true
+    row.duplicate = true
+    assert !eligible(row, 0)
+    row.duplicate = false
+    row.excluded = true
+    assert !eligible(row, 0)
+}
+
+test "JSON batch preserves order and empty results" {
+    let batch = Batch { threshold: 75, rows: [sample_row(77, -3), sample_row(73, 2), sample_row(0, 10)] }
+    let decoded = std.json.decode<Batch>(std.json.encode(batch))?
+    assert std.json.encode(decide(decoded)) == "[false,true,false]"
+    assert decide(Batch { threshold: 0, rows: [] }).is_empty()
+}
+
+test "feedback overlap decay ties and saturation" {
+    let p = Preference { shared: 2, net: 1, age_seconds: 302400.0 }
+    let input = Feedback { tokens: 5, weight: 5, preferences: [p] }
+    assert preference_delta(input) == 2
+    input.weight = 7
+    assert preference_delta(input) == 4
+    input.preferences[0].net = -1
+    assert preference_delta(input) == -4
+    input.tokens = 6
+    assert preference_delta(input) == 0
+    assert weighted_feedback(9, 4) == 10
+    assert weighted_feedback(-9, 4) == -10
+}
+
+test "old vote or removal cannot erase newer vote" {
+    assert update_vote(1, 11, 10, "👎", false) == 1
+    assert update_vote(1, 11, 12, "👎", true) == 1
+    assert update_vote(1, 11, 12, "👍", true) == 0
+    assert update_vote(1, 11, 12, "👎", false) == -1
+}
+
+test "quota windows remain separate" {
+    let quota = Quota { requests: 0, tokens: 0, requests_reset: 125.0, tokens_reset: 234.0 }
+    assert quota_reset(quota) == 234.0
+    quota.tokens = 1
+    assert quota_reset(quota) == 125.0
+    assert snapshot_stale(true, 1.0, .None, 62.0)
+    assert !snapshot_stale(false, 1.0, .None, 62.0)
+    assert snapshot_stale(false, 1.0, .Some(60.0), 60.0)
+    assert local_remaining(5, 8) == 0
+    assert backoff_ceiling(0) == 15 && backoff_ceiling(12) == 120
+}
+
+priv fn sample_route(name: str, provider: str, model: str) -> Route {
+    Route {
+        model: Model { name: name.clone(), provider: provider.clone(), model: model.clone(), enabled: true,
+            has_key: provider != "kilo", account: "", daily_requests: 100 }
+        used: 0, until: 0.0, blocked_route: "", provider_until: 0.0, available: true
+    }
+}
+
+test "anonymous provider restrictions and duplicate aliases" {
+    let state = sample_route("alias", "kilo", "vendor/product:free")
+    assert valid_model(state.model)
+    state.model.has_key = true
+    assert !valid_model(state.model)
+    state.model.has_key = false
+    for invalid in ["../product:free", "NVIDIA/product:free", "vendor/.:free", "vendor/paid", "é/a:free"] {
+        state.model.model = invalid.clone()
+        assert !valid_model(state.model)
+    }
+    let a = sample_route("same", "groq", "m")
+    let b = sample_route("same", "gemini", "m")
+    assert !valid_models([a.model, b.model])
+}
+
+test "routing respects order fallback mode expansion and shared limits" {
+    let input = Routing { routes: [sample_route("a","groq","m"), sample_route("b","kilo","v/m:free"), sample_route("c","nvidia","m")],
+        preferred: "b", fallback: true, live: true, expansion: false, now: 5.0 }
+    assert std.text.join(route(input), ",") == "b,a"
+    input.expansion = true
+    assert std.text.join(route(input), ",") == "a"
+    input.fallback = false
+    assert route(input).is_empty()
+    input.preferred = "auto"
+    input.routes[0].provider_until = 6.0
+    assert route(input).is_empty()
+}
+
+test "normalized decisions enforce identity budgets and source policy" {
+    let d = Decision { id: 1, post: true, on_focus: true, excluded: false, duplicate: false, importance: 90,
+        complex: true, text: "A rail line opened", emoji_valid: true, boilerplate: false }
+    let v = Validation { expected: [1], decisions: [d], length: "normal", source_links: false }
+    assert validate_decisions(v)
+    v.decisions[0].boilerplate = true
+    assert !validate_decisions(v)
+    v.decisions[0].excluded = true
+    assert validate_decisions(v)
+    v.expected[0] = 3
+    assert !validate_decisions(v)
+    assert emoji_limit(true, 90) == 4 && emoji_limit(false, 100) == 3
+}
+
+test "aliases share credentials only for the same enabled account" {
+    let first = sample_route("a", "cloudflare", "@cf/openai/gpt-oss-20b")
+    first.model.account = "0123456789abcdef0123456789abcdef"
+    let other = sample_route("b", "cloudflare", "@cf/openai/gpt-oss-120b")
+    other.model.has_key = false
+    other.model.account = "fedcba9876543210fedcba9876543210"
+    let input = Routing { routes: [first, other], preferred: "auto", fallback: true, live: false, expansion: false, now: 10.0 }
+    assert std.text.join(route(input), ",") == "a"
+    input.routes[1].model.account = "0123456789abcdef0123456789abcdef"
+    assert std.text.join(route(input), ",") == "a,b"
+    input.routes[0].model.enabled = false
+    assert route(input).is_empty()
+}
+
+test "route replacement resets only the stale alias cooldown" {
+    let input = Routing { routes: [sample_route("x", "groq", "m")], preferred: "auto", fallback: true, live: false, expansion: false, now: 10.0 }
+    input.routes[0].until = 20.0
+    assert route(input).is_empty()
+    input.routes[0].blocked_route = "groq:m"
+    assert route(input).is_empty()
+    input.routes[0].blocked_route = "groq:obsolete"
+    assert route(input).len() == 1
+    input.routes[0].provider_until = 11.0
+    assert route(input).is_empty()
+    input.routes[0].provider_until = 10.0
+    input.routes[0].used = 100
+    assert route(input).is_empty()
+}
+
+test "summary length counts Unicode characters and rejects URLs" {
+    assert !valid_summary("山山山山山山山山山", 28, 260)
+    assert valid_summary("山山山山山山山山山山", 28, 10)
+    assert !valid_summary("A headline HTTPs://example.org", 28, 260)
+    assert !valid_summary("Two words here", 2, 260)
+    assert !valid_summary("A long title", 28, 10)
+}
+
+test "untrusted extreme integers do not overflow the comparison" {
+    assert eligible(sample_row(std.i64.MAX, std.i64.MAX), 100)
+    assert !eligible(sample_row(std.i64.MIN, std.i64.MIN), 1)
+    assert !eligible(sample_row(std.i64.MIN, std.i64.MAX), 1)
+    assert eligible(sample_row(std.i64.MIN, std.i64.MIN), 0)
+}
+
+test "Unicode aliases and model IDs count scalars and reject controls" {
+    let state = sample_route("Ελληνικά_日本語-٣", "groq", "中文")
+    assert valid_model(state.model)
+    state.model.name = ""
+    state.model.model = ""
+    for i in 0..60u64 { state.model.name.push("界") }
+    for i in 0..150u64 { state.model.model.push("界") }
+    assert valid_model(state.model)
+    state.model.name.push("界")
+    assert !valid_model(state.model)
+    state.model.name = "worker"
+    state.model.model.push("界")
+    assert !valid_model(state.model)
+    for name in ["a b", "🍎", "a.b", "a\nb", "a/b", "auto"] {
+        assert !valid_model(sample_route(name, "groq", "test").model)
+    }
+    for id in ["a\tb", "model\n", "model\r"] {
+        assert !valid_model(sample_route("worker", "groq", id).model)
+    }
+}
+
+test "feedback excludes invalid ages and saturates extreme counts safely" {
+    let p = Preference { shared: 2, net: std.i64.MAX, age_seconds: -1.0 }
+    let input = Feedback { tokens: 2, weight: 10, preferences: [p] }
+    assert preference_delta(input) == 0
+    input.preferences[0].age_seconds = 604800.0
+    assert preference_delta(input) == 0
+    input.preferences[0].age_seconds = 0.0
+    assert preference_delta(input) == 10
+    assert weighted_feedback(std.i64.MIN, std.i64.MAX) == -10
+    assert local_remaining(std.i64.MAX, std.i64.MIN) == 0
+    assert local_remaining(std.i64.MAX, 0) == std.i64.MAX
+    assert backoff_ceiling(std.u64.MAX) == 120
+}
+
+test "summary normalizes whitespace before measuring limits" {
+    assert valid_summary("   Train   bridge\topened\n", 3, 19)
+    assert !valid_summary("Train\tbridge\nopened", 2, 19)
+    assert !valid_summary("Train　bridge opened", 2, 19)
+    assert valid_summary("Train　bridge opened", 3, 19)
+    assert !valid_summary("       short    ", 3, 19)
+    assert !valid_summary("           ", 3, 19)
+    assert !valid_summary("Train\tbridge\nopened", 3, 18)
+}

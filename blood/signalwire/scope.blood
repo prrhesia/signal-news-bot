@@ -1,0 +1,439 @@
+namespace signalwire.scope
+
+pub const DELETE_WINDOW_SECONDS: i64 = 86400
+pub const GROUP_COMMAND_WINDOW_MS: i64 = 600000
+pub const DM_COMMAND_WINDOW_MS: i64 = 120000
+pub const DM_RATE_LIMIT_MS: i64 = 1000
+pub const GROUP_RATE_LIMIT_MS: i64 = 2000
+pub const PAIR_TTL_MS: i64 = 300000
+pub const PAIR_MAX_ATTEMPTS: u64 = 8
+pub const CONFIRM_TTL_MS: i64 = 120000
+pub const REPLAY_RETENTION_SECONDS: i64 = 604800
+pub const MAX_COMMAND_CHARS: u64 = 2500
+pub const MAX_ADMIN_REPLY_CHARS: u64 = 3500
+pub const MAX_SOURCE_LEN: u64 = 128
+pub const MAX_REPLAY_ENTRIES: u64 = 16384
+pub const MAX_GROUP_RATE_ENTRIES: u64 = 2000
+
+@derive(Eq, Show)
+pub struct SignalScope {
+    pub group_id: str
+    pub account_selector: str
+}
+
+pub fn SignalScope.matches(a: SignalScope, b: SignalScope) -> bool {
+    a.group_id == b.group_id && a.account_selector == b.account_selector
+}
+
+pub fn SignalScope.has_group(s: SignalScope) -> bool {
+    !s.group_id.is_empty()
+}
+
+@derive(Eq, Show)
+pub struct AccountInfo {
+    pub number: Option<str>
+    pub aci: Option<str>
+    pub uuid: Option<str>
+}
+
+pub fn AccountInfo.primary_id(info: AccountInfo) -> Option<str> {
+    if info.number is .Some(v) {
+        if !v.is_empty() { return .Some(v.clone()) }
+    }
+    if info.aci is .Some(v) {
+        if !v.is_empty() { return .Some(v.clone()) }
+    }
+    if info.uuid is .Some(v) {
+        if !v.is_empty() { return .Some(v.clone()) }
+    }
+    .None
+}
+
+pub fn AccountInfo.identities(info: AccountInfo) -> Vec<str> {
+    let out = Vec.new<str>()
+    if info.number is .Some(v) {
+        if !v.is_empty() {
+            let low = std.text.ascii_lower_str(v)
+            if !out.contains(low) { out.push(low) }
+        }
+    }
+    if info.aci is .Some(v) {
+        if !v.is_empty() {
+            let low = std.text.ascii_lower_str(v)
+            if !out.contains(low) { out.push(low) }
+        }
+    }
+    if info.uuid is .Some(v) {
+        if !v.is_empty() {
+            let low = std.text.ascii_lower_str(v)
+            if !out.contains(low) { out.push(low) }
+        }
+    }
+    out
+}
+
+pub struct AccountDirectory {
+    pub selected_override: str
+    pub discovered_account: str
+    pub aliases: Map<str, Vec<str>>
+}
+
+pub fn AccountDirectory.new(selected_override: str) -> AccountDirectory {
+    AccountDirectory {
+        selected_override: selected_override.clone()
+        discovered_account: ""
+        aliases: Map.new<str, Vec<str>>()
+    }
+}
+
+pub fn AccountDirectory.current_account(dir: AccountDirectory) -> str {
+    if !dir.selected_override.is_empty() {
+        dir.selected_override.clone()
+    } else {
+        dir.discovered_account.clone()
+    }
+}
+
+pub fn AccountDirectory.record_accounts(mut dir: AccountDirectory, accounts: [AccountInfo]) -> Option<str> {
+    for info in accounts {
+        let ids = info.identities()
+        for id in ids {
+            dir.aliases.insert(id.clone(), ids.clone())
+        }
+    }
+    if accounts.len() == 1 {
+        let found = accounts[0].primary_id()
+        if found is .Some(id) {
+            if dir.selected_override.is_empty() {
+                dir.discovered_account = id.clone()
+            }
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+pub fn AccountDirectory.alias_set(dir: AccountDirectory, identity: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(identity)
+    match dir.aliases.get_view_str(lower) {
+        .Some(list) => list.to_owned()
+        .None => {
+            let single = Vec.new<str>()
+            if !lower.is_empty() {
+                single.push(lower)
+            }
+            single
+        }
+    }
+}
+
+pub fn AccountDirectory.matches_account(dir: AccountDirectory, candidate: str) -> bool {
+    let current = dir.current_account()
+    if current.is_empty() || candidate.is_empty() {
+        return false
+    }
+    let lowered = std.text.ascii_lower_str(candidate)
+    let set = dir.alias_set(current)
+    set.contains(lowered)
+}
+
+pub fn AccountDirectory.owns_any(dir: AccountDirectory, authors: [str]) -> bool {
+    let current = dir.current_account()
+    if current.is_empty() {
+        return false
+    }
+    let set = dir.alias_set(current)
+    for author in authors {
+        if !author.is_empty() && set.contains(std.text.ascii_lower_str(author)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AccountDirectory.needs_discovery(dir: AccountDirectory, authors: [str]) -> bool {
+    let current = dir.current_account()
+    if current.is_empty() {
+        return true
+    }
+    let key = std.text.ascii_lower_str(current)
+    if dir.aliases.get_view_str(key) is .Some(_) {
+        return false
+    }
+    for author in authors {
+        if !author.is_empty() && std.text.eq_ignore_ascii_case(author, current) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn AccountDirectory.is_self_source(
+    dir: AccountDirectory
+    source_number: Option<str>
+    source_uuid: Option<str>
+    source: Option<str>
+) -> bool {
+    let current = dir.current_account()
+    if current.is_empty() {
+        return false
+    }
+    let set = dir.alias_set(current)
+    if source_number is .Some(v) {
+        if !v.is_empty() && set.contains(std.text.ascii_lower_str(v)) {
+            return true
+        }
+    }
+    if source_uuid is .Some(v) {
+        if !v.is_empty() && set.contains(std.text.ascii_lower_str(v)) {
+            return true
+        }
+    }
+    if source is .Some(v) {
+        if !v.is_empty() && set.contains(std.text.ascii_lower_str(v)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_canonical_group_id(group_id: str) -> bool {
+    if group_id.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(group_id)
+    let raw = std.enc.base64_decode_vec_with(bytes.view_of(), .Standard, .Strict) catch {
+        _ => return false
+    }
+    if raw.len() != 32 {
+        return false
+    }
+    let encoded = std.enc.base64_str(raw.view_of(), .Standard)
+    encoded == group_id
+}
+
+pub fn normalize_uuid(raw: str) -> Option<str> {
+    if raw.is_empty() {
+        return .None
+    }
+    let parsed = std.Uuid.parse(raw) catch {
+        _ => return .None
+    }
+    .Some(parsed.text())
+}
+
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_delete_timestamp(timestamp_ms: i64, now_s: i64) -> Option<i64> {
+    if timestamp_ms <= 0 || now_s < 0 || now_s > 9000000000000i64 {
+        return .None
+    }
+    let lower_s = if now_s > DELETE_WINDOW_SECONDS { now_s - DELETE_WINDOW_SECONDS } else { 0i64 }
+    let lower_ms = lower_s * 1000
+    let upper_ms = now_s * 1000
+    if timestamp_ms > lower_ms && timestamp_ms <= upper_ms {
+        .Some(timestamp_ms)
+    } else {
+        .None
+    }
+}
+
+pub fn validate_delete_target(raw_timestamp: str, now_s: i64) -> Option<i64> {
+    if raw_timestamp.is_empty() || raw_timestamp.len() > 19 || !is_ascii_digits(raw_timestamp) {
+        return .None
+    }
+    let parsed = std.num.parse_i64(raw_timestamp) catch {
+        _ => return .None
+    }
+    validate_delete_timestamp(parsed, now_s)
+}
+
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let a_len = a.len()
+    let b_len = b.len()
+    let max_len = if a_len > b_len { a_len } else { b_len }
+    let diff: u64 = a_len ^ b_len
+    let acc = loop (i: u64 = 0, d: u64 = diff) {
+        if i >= max_len {
+            break d
+        }
+        let ab: u8 = if i < a_len { a.byte(i) } else { 0u8 }
+        let bb: u8 = if i < b_len { b.byte(i) } else { 0u8 }
+        continue(i + 1, d | (ab ^ bb).to_u64())
+    }
+    acc == 0
+}
+
+@derive(Eq, Show)
+pub struct PairState {
+    pub token: str
+    pub expires_ms: i64
+    pub candidate_uuid: Option<str>
+    pub attempts: u64
+}
+
+pub fn PairState.start(token: str, now_ms: i64) -> PairState {
+    PairState {
+        token: token.clone()
+        expires_ms: now_ms + PAIR_TTL_MS
+        candidate_uuid: .None
+        attempts: 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PairAttemptResult {
+    Matched
+    Inactive
+    Exhausted
+    Mismatch
+}
+
+pub fn PairState.try_pair(mut p: PairState, attempt: str, source_uuid: str, now_ms: i64) -> PairAttemptResult {
+    if p.candidate_uuid is .Some(_) || now_ms >= p.expires_ms {
+        return .Inactive
+    }
+    if p.attempts >= PAIR_MAX_ATTEMPTS {
+        return .Exhausted
+    }
+    p.attempts += 1
+    if constant_time_eq(attempt, p.token) {
+        p.candidate_uuid = .Some(source_uuid.clone())
+        .Matched
+    } else {
+        .Mismatch
+    }
+}
+
+pub fn PairState.approve(p: PairState, expected_token: str, now_ms: i64) -> Option<str> {
+    if now_ms >= p.expires_ms || !constant_time_eq(expected_token, p.token) {
+        return .None
+    }
+    p.candidate_uuid.clone()
+}
+
+@derive(Eq, Show)
+pub struct PendingConfirm {
+    pub code: str
+    pub expires_ms: i64
+    pub command: str
+}
+
+pub fn PendingConfirm.new(code: str, command: str, now_ms: i64) -> PendingConfirm {
+    PendingConfirm {
+        code: code.clone()
+        expires_ms: now_ms + CONFIRM_TTL_MS
+        command: command.clone()
+    }
+}
+
+pub fn consume_pending_confirm(mut pending: Option<PendingConfirm>, code: str, now_ms: i64) -> Option<str> {
+    let taken = std.mem.replace(mut pending, .None)
+    let .Some(item) = taken else { return .None }
+    if now_ms < item.expires_ms && constant_time_eq(code, item.code) {
+        .Some(item.command)
+    } else {
+        .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct GroupRouteConfig {
+    pub profile_id: str
+    pub scope: SignalScope
+    pub enabled: bool
+    pub removed: bool
+    pub members_enabled: bool
+    pub topic_feedback: bool
+    pub story_mute: bool
+    pub reply_cleanup: bool
+    pub maintenance: bool
+}
+
+pub fn GroupRouteConfig.is_disabled(g: GroupRouteConfig) -> bool {
+    !g.enabled || g.removed
+}
+
+pub struct AdminConfig {
+    pub dm_enabled: bool
+    pub admin_uuid: str
+    pub maintenance: bool
+    pub generation: u64
+    pub last_dm_ms: Option<i64>
+    pub pair: Option<PairState>
+    pub pending_confirm: Option<PendingConfirm>
+}
+
+pub fn AdminConfig.new(dm_enabled: bool, admin_uuid: str) -> AdminConfig {
+    AdminConfig {
+        dm_enabled
+        admin_uuid: admin_uuid.clone()
+        maintenance: false
+        generation: 0
+        last_dm_ms: .None
+        pair: .None
+        pending_confirm: .None
+    }
+}
+
+pub fn AdminConfig.is_authorized(a: AdminConfig, source_uuid: str) -> bool {
+    a.dm_enabled && !a.admin_uuid.is_empty() && std.text.eq_ignore_ascii_case(a.admin_uuid, source_uuid)
+}
+
+pub fn AdminConfig.revoke(mut a: AdminConfig) {
+    a.dm_enabled = false
+    a.admin_uuid = ""
+    a.pair = .None
+    a.pending_confirm = .None
+    a.generation += 1
+}
+
+pub fn AdminConfig.approve_pair(mut a: AdminConfig, expected_token: str, now_ms: i64) -> Option<str> {
+    let .Some(pair) = a.pair.clone() else { return .None }
+    let .Some(uuid) = pair.approve(expected_token, now_ms) else { return .None }
+    a.admin_uuid = uuid.clone()
+    a.dm_enabled = true
+    a.pair = .None
+    a.pending_confirm = .None
+    a.generation += 1
+    .Some(uuid)
+}
+
+pub fn recheck_admin_dispatch(
+    admin: AdminConfig
+    accounts: AccountDirectory
+    source_uuid: str
+    account: str
+    generation: u64
+) -> bool {
+    generation == admin.generation
+        && !admin.maintenance
+        && admin.is_authorized(source_uuid)
+        && accounts.current_account() == account
+}
+
+pub fn check_group_command_rate(mut last_command_ms: Map<str, i64>, source: str, now_ms: i64) -> bool {
+    if last_command_ms.len() > MAX_GROUP_RATE_ENTRIES {
+        last_command_ms.clear()
+    }
+    if source == "web" || source.starts_with("admin:") {
+        return true
+    }
+    if last_command_ms.get_view_str(source) is .Some(prev) {
+        if now_ms - prev < GROUP_RATE_LIMIT_MS {
+            return false
+        }
+    }
+    last_command_ms.insert(source.clone(), now_ms)
+    true
+}

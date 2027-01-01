@@ -155,6 +155,7 @@ class Swift(SignalFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_live_outbox_uses_available_slots_but_preview_can_review(self):
         self.config.update(max_posts_per_hour=1)
+        self.store.execute("UPDATE feeds SET instant=1 WHERE id=1")
         self.posted("Coastal fog warning", status="outbox", route="instant", sent_at=0, signal_timestamp="")
         row = self.add_item()
         with patch.object(self.pool, "analyze", return_value=("groq-20b", [decision(row["id"])])) as ai:

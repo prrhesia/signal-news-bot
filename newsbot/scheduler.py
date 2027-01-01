@@ -1,6 +1,8 @@
 import asyncio
 import time
 from datetime import datetime, timezone
+from . import native
+from .custom import provider_bucket
 
 
 class SharedFeeds:
@@ -37,7 +39,7 @@ class Scheduler:
         self.store.execute("DELETE FROM allocations WHERE day < date('now','-30 days')")
         providers = {}
         for model in hub.config.data["models"]:
-            providers.setdefault(model["provider"], []).append(model["name"])
+            providers.setdefault(provider_bucket(model), []).append(model["name"])
         for provider, names in providers.items():
             placeholders = ",".join("?" for _ in names)
             self.store.execute(
@@ -101,16 +103,16 @@ class Scheduler:
 
     def available(self, gid, model, extra=False):
         weights = self.weights()
-        if gid not in weights or self.hub.paused() or self.hub.groups[gid].config.data["paused"]:
+        if gid not in weights or self.hub.groups[gid].maintenance or self.hub.paused() or self.hub.groups[gid].config.data["paused"]:
             return False
-        provider = model["provider"]
+        provider = provider_bucket(model)
         if self.store.model_state("@" + provider)["until"] > time.time():
             return False
         cap = max(
             (
                 m.get("daily_requests", 200)
                 for m in self.hub.config.data["models"]
-                if m["provider"] == provider and m.get("enabled", True)
+                if provider_bucket(m) == provider and m.get("enabled", True)
             ),
             default=0,
         )
@@ -119,9 +121,19 @@ class Scheduler:
         used = counts.get(gid, 0)
         if sum(counts.values()) >= cap:
             return False
+        today = datetime.now(timezone.utc)
+        if sum(weights.values()) <= 100000000 and 0 < cap <= 100000:
+            request = dict(gid=gid, provider_cap=cap, alias_remaining=1, provider_cooled_down=False,
+                           globally_paused=False, group_paused=False, maintenance=False,
+                           borrowing=self.hub.config.data.get("borrowing", True), extra=extra,
+                           utc_day_ordinal=today.toordinal(), utc_hour=today.hour,
+                           weights=[dict(gid=g, weight=w) for g, w in weights.items()],
+                           allocations=[dict(gid=r["gid"], calls=r["calls"], extras=r["extras"]) for r in rows])
+            allowed = native.worker.call("B", request)
+            if type(allowed) is bool:
+                return allowed
         total = sum(weights.values())
         shares = {g: cap * w // total for g, w in weights.items()}
-        today = datetime.now(timezone.utc)
         order = list(weights)
         offset = today.toordinal() % len(order)
         order = order[offset:] + order[:offset]
@@ -139,24 +151,18 @@ class Scheduler:
 
     def reserve(self, gid, model, kind, size):
         extra = kind in ("expand", "recap")
-        if (
-            self.hub.groups[gid].maintenance
-            or not self.available(gid, model, extra)
-            or not self.hub.groups[gid].pool.local_remaining(model)
-        ):
-            return False
-        self.store.db.execute(
-            """INSERT INTO allocations VALUES(date('now'),?,?,1,?,?)
-            ON CONFLICT(day,provider,gid) DO UPDATE SET calls=calls+1,
-            articles=articles+excluded.articles, extras=extras+excluded.extras""",
-            (model["provider"], gid, size, int(extra)),
-        )
-        try:
+        with self.store.db:
+            self.store.db.execute("BEGIN IMMEDIATE")
+            if not self.available(gid, model, extra) or self.store.usage(model["name"])["requests"] >= model.get("daily_requests", 200):
+                return False
+            self.store.db.execute(
+                """INSERT INTO allocations VALUES(date('now'),?,?,1,?,?)
+                ON CONFLICT(day,provider,gid) DO UPDATE SET calls=calls+1,
+                articles=articles+excluded.articles, extras=extras+excluded.extras""",
+                (provider_bucket(model), gid, size, int(extra)),
+            )
             self.store.count_usage(model["name"], kind=kind)
-        except Exception:
-            self.store.db.rollback()
-            raise
-        return True
+            return True
 
     async def enter(self, gid):
         self.waiting[gid] = None
@@ -175,7 +181,7 @@ class Scheduler:
                         return (float("inf"), 0)
                     row = self.store.one(
                         "SELECT calls FROM allocations WHERE day=date('now') AND gid=? AND provider=?",
-                        (g, candidate[0]["provider"]),
+                        (g, provider_bucket(candidate[0])),
                     )
                     w = weights.get(g, 1)
                     return ((row["calls"] if row else 0) / w, -w)

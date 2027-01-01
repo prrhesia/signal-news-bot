@@ -1,0 +1,122 @@
+namespace service
+
+@derive(std.Json)
+priv struct Duration {
+    value: str
+    kind: str
+    low: u64
+    high: u64
+}
+
+@derive(std.Json)
+priv struct Feed {
+    url: str
+    xml: str
+    initialized: bool
+    now: i64
+    max_age_hours: i64
+    k0: u64
+    k1: u64
+}
+
+@derive(std.Json)
+priv struct Story {
+    id: str
+    url: str
+    title: str
+    description: str
+    published: i64
+    state: str
+    images: Vec<str>
+    videos: Vec<str>
+    video_page: str
+}
+
+priv fn sip_key(k0: u64, k1: u64) -> std.crypto.SipKey {
+    let raw: [u8; 16] = [
+        (k0 & 255).to_u8(), ((k0 >> 8) & 255).to_u8(), ((k0 >> 16) & 255).to_u8(), ((k0 >> 24) & 255).to_u8(),
+        ((k0 >> 32) & 255).to_u8(), ((k0 >> 40) & 255).to_u8(), ((k0 >> 48) & 255).to_u8(), ((k0 >> 56) & 255).to_u8(),
+        (k1 & 255).to_u8(), ((k1 >> 8) & 255).to_u8(), ((k1 >> 16) & 255).to_u8(), ((k1 >> 24) & 255).to_u8(),
+        ((k1 >> 32) & 255).to_u8(), ((k1 >> 40) & 255).to_u8(), ((k1 >> 48) & 255).to_u8(), ((k1 >> 56) & 255).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+priv fn stories(feed: Feed) -> str {
+    if feed.now < 0 || feed.now > 253402300799 || feed.max_age_hours < 1 || feed.max_age_hours > 87600 { return "null" }
+    let opts = intake.ParseOptions { max_age_hours: feed.max_age_hours }
+    let state = intake.FeedState { feed_id: 1, initialized: feed.initialized, fingerprint: "", last_base_url: "" }
+    let history = intake.DedupIndex.with_key(sip_key(feed.k0, feed.k1))
+    let batch = intake.ingest_feed(std.bytes.of_str(feed.xml), feed.url, state, feed.now, mut history, opts) catch { _ => return "null" }
+    let out: Vec<Story> = []
+    for item in batch.items {
+        let status = match item.state {
+            .Queued => "queued"
+            .Baseline => "baseline"
+            .Expired => "expired"
+        }
+        out.push(Story { id: item.guid.clone(), url: item.url.clone(), title: item.title.clone(),
+            description: item.description.clone(), published: item.published, state: status,
+            images: item.images.clone(), videos: item.videos.clone(), video_page: item.video_page.clone() })
+    }
+    std.json.encode(out)
+}
+
+priv fn receipt(data: str, deletion: bool) -> str {
+    match signalwire.receipt.classify_receipt_json(data, deletion) {
+        .Confirmed { .. } => "1"
+        .Partial { .. } => "2"
+        _ => "0"
+    }
+}
+
+priv fn dispatch(frame: str) -> str fails { std.json.Bad } {
+    if frame.len() < 2 || frame.byte(0) >= 128 { return "null" }
+    let data = frame[1..frame.len()]
+    match frame.byte(0) {
+        'P' => "true"
+        'I' => stories(std.json.decode<Feed>(data)?)
+        'Q' => std.json.encode(planning.select(std.json.decode<planning.Batch>(data)?))
+        'B' => std.json.encode(planning.evaluate_budget(std.json.decode<planning.BudgetRequest>(data)?).allowed)
+        'D' => std.json.encode(editor.decide(std.json.decode<editor.Batch>(data)?))
+        'F' => std.json.encode(editor.preference_delta(std.json.decode<editor.Feedback>(data)?))
+        'R' => std.json.encode(editor.route(std.json.decode<editor.Routing>(data)?))
+        'V' => std.json.encode(editor.validate_decisions(std.json.decode<editor.Validation>(data)?))
+        'W' => std.json.encode(commands.parse_watch(std.json.decode<str>(data)?))
+        'T' => std.json.encode(commands.parse_threshold(std.json.decode<str>(data)?))
+        'L' => std.json.encode(commands.parse_length(std.json.decode<str>(data)?))
+        'M' => std.json.encode(commands.parse_mode(std.json.decode<str>(data)?))
+        'A' => std.json.encode(commands.parse_toggle(std.json.decode<str>(data)?))
+        'U' => {
+            let d = std.json.decode<Duration>(data)?
+            std.json.encode(commands.parse_duration(d.value, d.kind, d.low, d.high))
+        }
+        'S' => receipt(data, false)
+        'X' => receipt(data, true)
+        'E' => std.json.encode(signalwire.formatting.emoji_parts(std.json.decode<str>(data)?))
+        _ => "null"
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { return }
+        for byte in chunk.view_of() {
+            if byte == 10 {
+                let request = line.to_str() catch { _ => "" }
+                let reply = dispatch(request) catch { _ => "null" }
+                if reply.len() > 1048575 {
+                    std.sys.Stdio.write_out(std.bytes.of_str("null\n"))?
+                } else {
+                    std.sys.Stdio.write_out(std.bytes.of_str("${reply}\n"))?
+                }
+                line.clear()
+            } else {
+                if line.len() >= 1048576 { return }
+                line.push_byte(byte)
+            }
+        }
+    }
+}

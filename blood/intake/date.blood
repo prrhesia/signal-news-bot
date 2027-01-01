@@ -1,0 +1,197 @@
+namespace intake
+
+priv fn date_month_from_name(name: str) -> Option<u8> {
+    let lower: str = std.text.ascii_lower_str(name)
+    match lower {
+        "jan" | "january" => .Some(1)
+        "feb" | "february" => .Some(2)
+        "mar" | "march" => .Some(3)
+        "apr" | "april" => .Some(4)
+        "may" => .Some(5)
+        "jun" | "june" => .Some(6)
+        "jul" | "july" => .Some(7)
+        "aug" | "august" => .Some(8)
+        "sep" | "sept" | "september" => .Some(9)
+        "oct" | "october" => .Some(10)
+        "nov" | "november" => .Some(11)
+        "dec" | "december" => .Some(12)
+        _ => .None
+    }
+}
+
+priv fn date_tz_offset_secs(tok: str) -> Option<i64> {
+    let len: u64 = tok.len()
+    if len == 0 {
+        return .None
+    }
+    let first: u8 = tok.byte(0)
+    if first == '+' || first == '-' {
+        let sign: i64 = if first == '-' { -1 } else { 1 }
+        let rest_view: view str = tok[1..len]
+        let rest: str = rest_view.to_owned()
+        let (h_str, m_str) = if rest.len() == 4 && rest.is_char_boundary(2) {
+            let hv: view str = rest[0..2]
+            let mv: view str = rest[2..4]
+            (hv.to_owned(), mv.to_owned())
+        } else if rest.len() == 5 && rest.is_char_boundary(2) && rest.is_char_boundary(3) && rest.byte(2) == ':' {
+            let hv: view str = rest[0..2]
+            let mv: view str = rest[3..5]
+            (hv.to_owned(), mv.to_owned())
+        } else {
+            return .None
+        }
+        let .Some(h) = intake_parse_decimal_u64(h_str, 2) else { return .None }
+        let .Some(m) = intake_parse_decimal_u64(m_str, 2) else { return .None }
+        if h > 23 || m > 59 {
+            return .None
+        }
+        return .Some(sign * (h.to_i64() * 3600 + m.to_i64() * 60))
+    }
+    let upper: str = std.text.ascii_upper_str(tok)
+    match upper {
+        "GMT" | "UTC" | "UT" | "Z" => .Some(0)
+        "EST" => .Some(-5 * 3600)
+        "EDT" => .Some(-4 * 3600)
+        "CST" => .Some(-6 * 3600)
+        "CDT" => .Some(-5 * 3600)
+        "MST" => .Some(-7 * 3600)
+        "MDT" => .Some(-6 * 3600)
+        "PST" => .Some(-8 * 3600)
+        "PDT" => .Some(-7 * 3600)
+        "CET" => .Some(3600)
+        "CEST" => .Some(2 * 3600)
+        _ => .None
+    }
+}
+
+priv fn date_epoch_from_parts(year: i32, month: u8, day: u8, hour: u64, minute: u64, second: u64, offset_secs: i64) -> Option<i64> {
+    if year < 1970 || year > 9999 {
+        return .None
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return .None
+    }
+    let sec_clamped: u64 = if second == 60 { 59 } else { second }
+    let .Some(mo) = std.time.Month.check(month) else { return .None }
+    let .Some(dy) = std.time.Day.check(day) else { return .None }
+    let d: std.time.Date = (try std.time.date(year, mo, dy)).ok() ?? { return .None }
+    let days: i64 = std.time.days_from_civil(d)
+    let utc_secs: i64 = days * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + sec_clamped.to_i64()
+    let epoch: i64 = utc_secs - offset_secs
+    if epoch < 0 {
+        return .None
+    }
+    .Some(epoch)
+}
+
+priv fn date_parse_hms(tok: str) -> Option<(u64, u64, u64)> {
+    let parts: Vec<str> = tok.split(":")
+    if parts.len() != 2 && parts.len() != 3 {
+        return .None
+    }
+    let .Some(h) = intake_parse_decimal_u64(parts[0].clone(), 2) else { return .None }
+    let .Some(m) = intake_parse_decimal_u64(parts[1].clone(), 2) else { return .None }
+    let s: u64 = if parts.len() == 3 {
+        let sec_raw: str = parts[2].clone()
+        let sec_main: str = match (try std.text.split_once(sec_raw, ".")).ok() {
+            .Some(pair) => pair.before
+            .None => sec_raw
+        }
+        let .Some(sv) = intake_parse_decimal_u64(sec_main, 2) else { return .None }
+        sv
+    } else {
+        0
+    }
+    .Some((h, m, s))
+}
+
+priv fn date_parse_rfc2822(s: str) -> Option<i64> {
+    let without_day: str = match (try std.text.split_once(s, ",")).ok() {
+        .Some(pair) => pair.after.trim()
+        .None => s.trim()
+    }
+    let toks: Vec<str> = std.text.split_whitespace(without_day)
+    if toks.len() < 4 || toks.len() > 6 {
+        return .None
+    }
+    let .Some(day_u64) = intake_parse_decimal_u64(toks[0].clone(), 2) else { return .None }
+    let .Some(month) = date_month_from_name(toks[1].clone()) else { return .None }
+    let .Some(year_u64) = intake_parse_decimal_u64(toks[2].clone(), 4) else { return .None }
+    let year: i32 = if toks[2].len() == 2 {
+        if year_u64 <= 49 { 2000 + year_u64.to_i32() } else { 1900 + year_u64.to_i32() }
+    } else if toks[2].len() == 4 {
+        year_u64.to_i32()
+    } else {
+        return .None
+    }
+    let .Some((h, m, sec)) = date_parse_hms(toks[3].clone()) else { return .None }
+    let offset_secs: i64 = if toks.len() >= 5 {
+        date_tz_offset_secs(toks[4].clone()) ?? { return .None }
+    } else {
+        0
+    }
+    date_epoch_from_parts(year, month, day_u64.to_u8(), h, m, sec, offset_secs)
+}
+
+priv fn date_parse_iso_fallback(s: str) -> Option<i64> {
+    let len: u64 = s.len()
+    if len < 10 || !s.is_char_boundary(10) {
+        return .None
+    }
+    let d_part_v: view str = s[0..10]
+    let d: std.time.Date = (try std.time.parse_date(d_part_v.to_owned())).ok() ?? { return .None }
+    if len == 10 {
+        return .Some(std.time.days_from_civil(d) * 86400)
+    }
+    let sep: u8 = s.byte(10)
+    if sep != 'T' && sep != 't' && sep != ' ' {
+        return .None
+    }
+    let rest_v: view str = s[11..len]
+    let rest: str = rest_v.to_owned().trim()
+    let time_tok: str = ""
+    let tz_tok: str = ""
+    loop (i: u64 = 0) {
+        if i >= rest.len() {
+            time_tok = rest.clone()
+            break
+        }
+        let b: u8 = rest.byte(i)
+        if b == 'Z' || b == 'z' || b == '+' || b == '-' {
+            let tv: view str = rest[0..i]
+            let zv: view str = rest[i..rest.len()]
+            time_tok = tv.to_owned()
+            tz_tok = zv.to_owned()
+            break
+        }
+        continue(i + 1)
+    }
+    let .Some((h, m, sec)) = date_parse_hms(time_tok.trim()) else { return .None }
+    let offset: i64 = if tz_tok.is_empty() {
+        0
+    } else {
+        date_tz_offset_secs(tz_tok) ?? { return .None }
+    }
+    date_epoch_from_parts(d.year, d.month, d.day, h, m, sec, offset)
+}
+
+pub fn parse_feed_timestamp(raw: str) -> Option<i64> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 80 {
+        return .None
+    }
+    match (try std.time.parse_rfc3339(trimmed)).ok() {
+        .Some(ts) => {
+            let secs: i64 = ts.ns / 1_000_000_000
+            if secs < 0 {
+                return .None
+            }
+            return .Some(secs)
+        }
+        .None => {}
+    }
+    if date_parse_iso_fallback(trimmed) is .Some(secs) {
+        return .Some(secs)
+    }
+    date_parse_rfc2822(trimmed)
+}

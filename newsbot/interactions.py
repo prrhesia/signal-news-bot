@@ -4,6 +4,7 @@ import hashlib
 import re
 import time
 
+from . import native
 from .ai import PoolUnavailable, split_story_text, unique_emoji
 from .editorial import LOOKBACK, RECEIVED, in_group, local_duplicate, metadata, related, sql_scope, terms
 from .expansion import feed_details, plain_details, web_details
@@ -471,6 +472,13 @@ def topic_preferences(store, config, now):
 
 def preference_delta(item, preferences, weight=3):
     tokens = terms(item["title"])
+    if (preferences and len(preferences) <= 150
+            and all(0 < age <= 1 and 1 - ((1 - age) * LOOKBACK) / LOOKBACK == age for _, _, age in preferences)):
+        rows = [dict(shared=len(tags & tokens), net=net, age_seconds=(1 - age) * LOOKBACK)
+                for tags, net, age in preferences]
+        delta = native.worker.call("F", dict(tokens=len(tokens), weight=weight, preferences=rows))
+        if type(delta) is int and -10 <= delta <= 10:
+            return delta
     midpoint = sum(weighted_feedback(net, weight) * age for tags, net, age in preferences
                    if len(tags & tokens) >= 2 and len(tags & tokens) / max(1, len(tokens)) >= .34)
     return weighted_feedback(round(midpoint), 1)
@@ -536,7 +544,7 @@ async def edit_due_footer(engine):
 
 
 def boolean_setting(engine, arg, key, command, label, explanation):
-    if arg not in {"", "on", "off"}:
+    if arg and native.setting("A", arg, {"on", "off"}) is None:
         return notice(f"⚠️ Use {command} on|off")
     if arg:
         engine.config.update(**{key: arg == "on"})

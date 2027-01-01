@@ -3,6 +3,20 @@ from pathlib import Path
 
 VERSION = (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip()
 RELEASES = {
+    "1.2.1": ("🩸 Crimson", (
+        "🧠 Add custom OpenAI-compatible providers from the G1 dashboard",
+        "🧪 Test a saved endpoint with a synthetic article",
+        "🎚️ Set fallback priority and daily attempt caps",
+        "🔐 Custom keys stay with the saved endpoint",
+        "📡 /watch 12 on · prioritize a feed every minute",
+    )),
+    "1.2.0": ("🩸 Crimson", (
+        "📡 /watch 12 on · prioritize a feed every minute",
+        "🎯 /watch 12 · see intake and off-focus skips",
+        "⚡ Faster queue wakeups and batch processing",
+        "🧠 Optional DeepSeek Flash 1214 and Kilo routes",
+        "🩸 Blood ranks related stories on supported hosts",
+    )),
     "1.1.7": ("Nexus", (
         "👥 Independent groups on one Signal account",
         "⚖️ Share provider budgets with equal, ranked or custom weights",

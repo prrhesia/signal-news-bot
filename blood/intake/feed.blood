@@ -1,0 +1,861 @@
+namespace intake
+
+priv struct RawMediaItem {
+    url: str
+    mime: str
+    medium: str
+    length_str: str
+    width_str: str
+    height_str: str
+    expression: str
+}
+
+priv struct EntryDraft {
+    guid: str
+    url: str
+    title: str
+    description: str
+    author: str
+    published: Option<i64>
+    image_urls: Vec<str>
+    video_urls: Vec<str>
+    video_page: str
+    nitter_status: Option<NitterStatus>
+    rejections: Vec<MediaRejection>
+}
+
+priv fn feed_collect_media_content(doc: XmlDoc, entry_idx: u64) -> Vec<RawMediaItem> {
+    let out: Vec<RawMediaItem> = []
+    let candidates: Vec<u64> = xml_children_qname(doc, entry_idx, "media", "content")
+    let groups: Vec<u64> = xml_children_qname(doc, entry_idx, "media", "group")
+    for gi in 0..groups.len() {
+        let nested: Vec<u64> = xml_children_qname(doc, groups[gi], "media", "content")
+        for ni in 0..nested.len() {
+            candidates.push(nested[ni])
+        }
+    }
+    for i in 0..candidates.len() {
+        let n: u64 = candidates[i]
+        out.push(RawMediaItem {
+            url: xml_attr_ci(doc, n, "url") ?? ""
+            mime: xml_attr_ci(doc, n, "type") ?? ""
+            medium: xml_attr_ci(doc, n, "medium") ?? ""
+            length_str: xml_attr_ci(doc, n, "fileSize") ?? (xml_attr_ci(doc, n, "length") ?? "")
+            width_str: xml_attr_ci(doc, n, "width") ?? ""
+            height_str: xml_attr_ci(doc, n, "height") ?? ""
+            expression: xml_attr_ci(doc, n, "expression") ?? ""
+        })
+    }
+    out
+}
+
+priv fn feed_collect_media_thumbnails(doc: XmlDoc, entry_idx: u64) -> Vec<RawMediaItem> {
+    let out: Vec<RawMediaItem> = []
+    let candidates: Vec<u64> = xml_children_qname(doc, entry_idx, "media", "thumbnail")
+    let groups: Vec<u64> = xml_children_qname(doc, entry_idx, "media", "group")
+    for gi in 0..groups.len() {
+        let nested: Vec<u64> = xml_children_qname(doc, groups[gi], "media", "thumbnail")
+        for ni in 0..nested.len() {
+            candidates.push(nested[ni])
+        }
+    }
+    for i in 0..candidates.len() {
+        let n: u64 = candidates[i]
+        out.push(RawMediaItem {
+            url: xml_attr_ci(doc, n, "url") ?? ""
+            mime: ""
+            medium: "image"
+            length_str: xml_attr_ci(doc, n, "fileSize") ?? (xml_attr_ci(doc, n, "length") ?? "")
+            width_str: xml_attr_ci(doc, n, "width") ?? ""
+            height_str: xml_attr_ci(doc, n, "height") ?? ""
+            expression: ""
+        })
+    }
+    out
+}
+
+priv fn feed_collect_enclosures(doc: XmlDoc, entry_idx: u64, kind: FeedKind) -> Vec<RawMediaItem> {
+    let out: Vec<RawMediaItem> = []
+    if kind is .Rss {
+        let nodes: Vec<u64> = xml_children(doc, entry_idx, "enclosure")
+        for i in 0..nodes.len() {
+            let n: u64 = nodes[i]
+            out.push(RawMediaItem {
+                url: xml_attr_ci(doc, n, "url") ?? ""
+                mime: xml_attr_ci(doc, n, "type") ?? ""
+                medium: ""
+                length_str: xml_attr_ci(doc, n, "length") ?? ""
+                width_str: xml_attr_ci(doc, n, "width") ?? ""
+                height_str: xml_attr_ci(doc, n, "height") ?? ""
+                expression: ""
+            })
+        }
+    } else {
+        let links: Vec<u64> = xml_children(doc, entry_idx, "link")
+        for i in 0..links.len() {
+            let n: u64 = links[i]
+            let rel: str = std.text.ascii_lower_str((xml_attr_ci(doc, n, "rel") ?? "").trim())
+            if rel == "enclosure" {
+                out.push(RawMediaItem {
+                    url: xml_attr_ci(doc, n, "href") ?? ""
+                    mime: xml_attr_ci(doc, n, "type") ?? ""
+                    medium: ""
+                    length_str: xml_attr_ci(doc, n, "length") ?? ""
+                    width_str: ""
+                    height_str: ""
+                    expression: ""
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn feed_is_non_image_extension(raw_url: str) -> bool {
+    let path_part: str = match (try std.text.split_once(raw_url, "?")).ok() {
+        .Some(pair) => std.text.ascii_lower_str(pair.before)
+        .None => std.text.ascii_lower_str(raw_url)
+    }
+    let clean: str = match (try std.text.split_once(path_part, "#")).ok() {
+        .Some(pair) => pair.before
+        .None => path_part
+    }
+    clean.ends_with(".mp4")
+        || clean.ends_with(".m3u8")
+        || clean.ends_with(".mpd")
+        || clean.ends_with(".webm")
+        || clean.ends_with(".mp3")
+        || clean.ends_with(".pdf")
+        || clean.ends_with(".zip")
+}
+
+priv fn feed_extract_images(media_content: Vec<RawMediaItem>, enclosures: Vec<RawMediaItem>, thumbnails: Vec<RawMediaItem>, base_url: str, options: ParseOptions, mut rejections: Vec<MediaRejection>) -> Vec<str> {
+    let urls: Vec<str> = []
+    let keys: Vec<str> = []
+    let mc_limit: u64 = if media_content.len() < DEFAULT_MAX_MEDIA_CANDIDATES { media_content.len() } else { DEFAULT_MAX_MEDIA_CANDIDATES }
+    for i in 0..mc_limit {
+        let item: view RawMediaItem = media_content[i]
+        let mime: str = std.text.ascii_lower_str(item.mime.trim())
+        let medium: str = std.text.ascii_lower_str(item.medium.trim())
+        let expr: str = std.text.ascii_lower_str(item.expression.trim())
+        if (!mime.is_empty() && !is_valid_image_mime(mime)) || (!medium.is_empty() && medium != "image") {
+            rejections.push(MediaRejection { kind: .Image, reason: .BadMime })
+            continue
+        }
+        if mime.is_empty() && medium.is_empty() && feed_is_non_image_extension(item.url) {
+            rejections.push(MediaRejection { kind: .Image, reason: .BadMime })
+            continue
+        }
+        if expr == "sample" {
+            rejections.push(MediaRejection { kind: .Image, reason: .Sample })
+            continue
+        }
+        match validate_image_candidate(ImageAttrs {
+            url: item.url.clone()
+            size: item.length_str.clone()
+            width: item.width_str.clone()
+            height: item.height_str.clone()
+            base_url: base_url.clone()
+        }, options.max_image_bytes) {
+            .Ok(url) => {
+                let ckey: str = canonical_url(url)
+                if !html_push_unique_url(mut urls, mut keys, move ckey, move url) {
+                    rejections.push(MediaRejection { kind: .Image, reason: .Duplicate })
+                }
+            }
+            .Err(reason) => rejections.push(MediaRejection { kind: .Image, reason })
+        }
+    }
+    let enc_limit: u64 = if enclosures.len() < DEFAULT_MAX_MEDIA_CANDIDATES { enclosures.len() } else { DEFAULT_MAX_MEDIA_CANDIDATES }
+    for i in 0..enc_limit {
+        let item: view RawMediaItem = enclosures[i]
+        let mime: str = std.text.ascii_lower_str(item.mime.trim())
+        let medium: str = std.text.ascii_lower_str(item.medium.trim())
+        let expr: str = std.text.ascii_lower_str(item.expression.trim())
+        if !is_valid_image_mime(mime) || (!medium.is_empty() && medium != "image") {
+            rejections.push(MediaRejection { kind: .Image, reason: .BadMime })
+            continue
+        }
+        if expr == "sample" {
+            rejections.push(MediaRejection { kind: .Image, reason: .Sample })
+            continue
+        }
+        match validate_image_candidate(ImageAttrs {
+            url: item.url.clone()
+            size: item.length_str.clone()
+            width: item.width_str.clone()
+            height: item.height_str.clone()
+            base_url: base_url.clone()
+        }, options.max_image_bytes) {
+            .Ok(url) => {
+                let ckey: str = canonical_url(url)
+                if !html_push_unique_url(mut urls, mut keys, move ckey, move url) {
+                    rejections.push(MediaRejection { kind: .Image, reason: .Duplicate })
+                }
+            }
+            .Err(reason) => rejections.push(MediaRejection { kind: .Image, reason })
+        }
+    }
+    if urls.is_empty() && media_content.is_empty() && enclosures.is_empty() {
+        let th_limit: u64 = if thumbnails.len() < DEFAULT_MAX_THUMBNAILS { thumbnails.len() } else { DEFAULT_MAX_THUMBNAILS }
+        for i in 0..th_limit {
+            let item: view RawMediaItem = thumbnails[i]
+            match validate_image_candidate(ImageAttrs {
+            url: item.url.clone()
+            size: item.length_str.clone()
+            width: item.width_str.clone()
+            height: item.height_str.clone()
+            base_url: base_url.clone()
+        }, options.max_image_bytes) {
+                .Ok(url) => {
+                    urls.push(url)
+                    break
+                }
+                .Err(reason) => rejections.push(MediaRejection { kind: .Image, reason })
+            }
+        }
+    }
+    urls
+}
+
+priv fn feed_extract_video_list(items: Vec<RawMediaItem>, base_url: str, options: ParseOptions, mut urls: Vec<str>, mut keys: Vec<str>, mut rejections: Vec<MediaRejection>) {
+    let limit: u64 = if items.len() < DEFAULT_MAX_MEDIA_CANDIDATES { items.len() } else { DEFAULT_MAX_MEDIA_CANDIDATES }
+    for i in 0..limit {
+        let item: view RawMediaItem = items[i]
+        if !html_check_length_limit(item.length_str, options.max_video_bytes) {
+            rejections.push(MediaRejection { kind: .Video, reason: .Oversize })
+            continue
+        }
+        let medium: str = std.text.ascii_lower_str(item.medium.trim())
+        let expr: str = std.text.ascii_lower_str(item.expression.trim())
+        if !medium.is_empty() && medium != "video" {
+            continue
+        }
+        if expr == "sample" {
+            rejections.push(MediaRejection { kind: .Video, reason: .Sample })
+            continue
+        }
+        let mime: str = item.mime.trim()
+        if medium == "video" && mime.is_empty() {
+            if html_is_stream_or_webm(item.url) {
+                rejections.push(MediaRejection { kind: .Video, reason: .BadMime })
+                continue
+            }
+            mime = "video/mp4"
+        }
+        match video_source_url(item.url, base_url, mime) {
+            .Some(url) => {
+                let ckey: str = canonical_url(url)
+                if !html_push_unique_url(mut urls, mut keys, move ckey, move url) {
+                    rejections.push(MediaRejection { kind: .Video, reason: .Duplicate })
+                }
+            }
+            .None => rejections.push(MediaRejection { kind: .Video, reason: .BadMime })
+        }
+    }
+}
+
+priv fn feed_extract_videos(media_content: Vec<RawMediaItem>, enclosures: Vec<RawMediaItem>, base_url: str, options: ParseOptions, mut rejections: Vec<MediaRejection>) -> Vec<str> {
+    let urls: Vec<str> = []
+    let keys: Vec<str> = []
+    feed_extract_video_list(media_content, base_url, options, mut urls, mut keys, mut rejections)
+    feed_extract_video_list(enclosures, base_url, options, mut urls, mut keys, mut rejections)
+    urls
+}
+
+priv fn feed_entry_link(doc: XmlDoc, entry_idx: u64, kind: FeedKind) -> str {
+    if kind is .Rss {
+        match xml_first_child(doc, entry_idx, "link") {
+            .Some(n) => {
+                let txt: str = xml_collect_text(doc, n, DEFAULT_MAX_URL_BYTES * 2).trim()
+                if !txt.is_empty() {
+                    return txt
+                }
+                let href: str = (xml_attr_ci(doc, n, "href") ?? "").trim()
+                if !href.is_empty() {
+                    return href
+                }
+            }
+            .None => {}
+        }
+        let atom_links: Vec<u64> = xml_children_qname(doc, entry_idx, "atom", "link")
+        for i in 0..atom_links.len() {
+            let rel: str = std.text.ascii_lower_str((xml_attr_ci(doc, atom_links[i], "rel") ?? "").trim())
+            if rel.is_empty() || rel == "alternate" {
+                let href: str = (xml_attr_ci(doc, atom_links[i], "href") ?? "").trim()
+                if !href.is_empty() {
+                    return href
+                }
+            }
+        }
+        return ""
+    }
+    let links: Vec<u64> = xml_children(doc, entry_idx, "link")
+    let fallback: str = ""
+    for i in 0..links.len() {
+        let rel: str = std.text.ascii_lower_str((xml_attr_ci(doc, links[i], "rel") ?? "").trim())
+        let href: str = (xml_attr_ci(doc, links[i], "href") ?? "").trim()
+        if href.is_empty() {
+            continue
+        }
+        if rel == "alternate" {
+            return href
+        }
+        if rel.is_empty() && fallback.is_empty() {
+            fallback = href
+        }
+    }
+    fallback
+}
+
+priv fn feed_entry_guid(doc: XmlDoc, entry_idx: u64, kind: FeedKind, url: str, title: str) -> str {
+    let raw: str = if kind is .Rss {
+        match xml_first_child(doc, entry_idx, "guid") {
+            .Some(n) => xml_collect_text(doc, n, DEFAULT_MAX_GUID_CHARS * 4).trim()
+            .None => ""
+        }
+    } else {
+        match xml_first_child(doc, entry_idx, "id") {
+            .Some(n) => xml_collect_text(doc, n, DEFAULT_MAX_GUID_CHARS * 4).trim()
+            .None => ""
+        }
+    }
+    let chosen: str = if !raw.is_empty() {
+        raw
+    } else if !url.is_empty() {
+        url.clone()
+    } else {
+        title.clone()
+    }
+    truncate_chars(chosen, DEFAULT_MAX_GUID_CHARS)
+}
+
+priv fn feed_entry_author(doc: XmlDoc, entry_idx: u64, kind: FeedKind) -> str {
+    if kind is .Rss {
+        if xml_first_child_qname(doc, entry_idx, "dc", "creator") is .Some(n) {
+            return plain_text(xml_collect_text(doc, n, 2000), DEFAULT_MAX_AUTHOR_CHARS)
+        }
+        if xml_first_child(doc, entry_idx, "author") is .Some(n) {
+            return plain_text(xml_collect_text(doc, n, 2000), DEFAULT_MAX_AUTHOR_CHARS)
+        }
+        return ""
+    }
+    if xml_first_child(doc, entry_idx, "author") is .Some(a) {
+        if xml_first_child(doc, a, "name") is .Some(n) {
+            return plain_text(xml_collect_text(doc, n, 2000), DEFAULT_MAX_AUTHOR_CHARS)
+        }
+        return plain_text(xml_collect_text(doc, a, 2000), DEFAULT_MAX_AUTHOR_CHARS)
+    }
+    ""
+}
+
+priv fn feed_entry_timestamp(doc: XmlDoc, entry_idx: u64, kind: FeedKind) -> Option<i64> {
+    if kind is .Rss {
+        if xml_first_child(doc, entry_idx, "pubDate") is .Some(n) {
+            if parse_feed_timestamp(xml_collect_text(doc, n, 128)) is .Some(ts) {
+                return .Some(ts)
+            }
+        }
+        if xml_first_child_qname(doc, entry_idx, "dc", "date") is .Some(n) {
+            if parse_feed_timestamp(xml_collect_text(doc, n, 128)) is .Some(ts) {
+                return .Some(ts)
+            }
+        }
+        if xml_first_child(doc, entry_idx, "published") is .Some(n) {
+            if parse_feed_timestamp(xml_collect_text(doc, n, 128)) is .Some(ts) {
+                return .Some(ts)
+            }
+        }
+        if xml_first_child(doc, entry_idx, "updated") is .Some(n) {
+            if parse_feed_timestamp(xml_collect_text(doc, n, 128)) is .Some(ts) {
+                return .Some(ts)
+            }
+        }
+        return .None
+    }
+    if xml_first_child(doc, entry_idx, "published") is .Some(n) {
+        if parse_feed_timestamp(xml_collect_text(doc, n, 128)) is .Some(ts) {
+            return .Some(ts)
+        }
+    }
+    if xml_first_child(doc, entry_idx, "updated") is .Some(n) {
+        if parse_feed_timestamp(xml_collect_text(doc, n, 128)) is .Some(ts) {
+            return .Some(ts)
+        }
+    }
+    if xml_first_child(doc, entry_idx, "issued") is .Some(n) {
+        if parse_feed_timestamp(xml_collect_text(doc, n, 128)) is .Some(ts) {
+            return .Some(ts)
+        }
+    }
+    if xml_first_child(doc, entry_idx, "created") is .Some(n) {
+        if parse_feed_timestamp(xml_collect_text(doc, n, 128)) is .Some(ts) {
+            return .Some(ts)
+        }
+    }
+    .None
+}
+
+priv fn feed_collect_content_blocks(doc: XmlDoc, entry_idx: u64, kind: FeedKind, max_snippet: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if kind is .Rss {
+        let nodes: Vec<u64> = xml_children_qname(doc, entry_idx, "content", "encoded")
+        for i in 0..nodes.len() {
+            out.push(xml_collect_text(doc, nodes[i], max_snippet))
+        }
+    } else {
+        let nodes: Vec<u64> = xml_children(doc, entry_idx, "content")
+        for i in 0..nodes.len() {
+            out.push(xml_collect_text(doc, nodes[i], max_snippet))
+        }
+    }
+    out
+}
+
+priv fn feed_increment_claim(mut map: std.SecureMap<str, u64>, move key: str) {
+    let next: u64 = match map.get_view_str(key) {
+        .Some(c) => c + 1
+        .None => 1
+    }
+    map.insert(move key, next)
+}
+
+priv fn feed_claim_count(map: std.SecureMap<str, u64>, key: str) -> u64 {
+    match map.get_view_str(key) {
+        .Some(c) => c
+        .None => 0
+    }
+}
+
+priv fn feed_parse_drafts(doc: XmlDoc, base_url: str, options: ParseOptions) -> (FeedKind, str, str, Vec<EntryDraft>, bool) fails { IntakeError } {
+    let root_local: str = std.text.ascii_lower_str(doc.nodes[doc.root].local)
+    let (kind, meta_idx, item_nodes) = match root_local {
+        "rss" => {
+            let .Some(ch) = xml_first_child(doc, doc.root, "channel") else { fail IntakeError.NotAFeed }
+            (FeedKind.Rss, ch, xml_children(doc, ch, "item"))
+        }
+        "rdf" => {
+            let ch: u64 = xml_first_child(doc, doc.root, "channel") ?? doc.root
+            (FeedKind.Rss, ch, xml_children(doc, doc.root, "item"))
+        }
+        "feed" => {
+            (FeedKind.Atom, doc.root, xml_children(doc, doc.root, "entry"))
+        }
+        _ => fail IntakeError.NotAFeed
+    }
+    let feed_title: str = match xml_first_child(doc, meta_idx, "title") {
+        .Some(n) => plain_text(xml_collect_text(doc, n, 4000), DEFAULT_MAX_FEED_TITLE_CHARS, options.max_snippet_bytes)
+        .None => ""
+    }
+    let feed_link_raw: str = feed_entry_link(doc, meta_idx, kind)
+    let feed_link: str = if !feed_link_raw.is_empty() {
+        match resolve_url(base_url, feed_link_raw) {
+            .Some(u) if is_public_url(u) => canonical_url(u)
+            _ => ""
+        }
+    } else {
+        ""
+    }
+    let truncated: bool = item_nodes.len() > options.max_entries
+    let entry_limit: u64 = if truncated { options.max_entries } else { item_nodes.len() }
+    let drafts: Vec<EntryDraft> = []
+    for i in 0..entry_limit {
+        let en: u64 = item_nodes[i]
+        let entry_base: str = xml_effective_base(doc, en, base_url) ?? ""
+        let title: str = match xml_first_child(doc, en, "title") {
+            .Some(n) => plain_text(xml_collect_text(doc, n, 16_000), DEFAULT_MAX_TITLE_CHARS, options.max_snippet_bytes)
+            .None => ""
+        }
+        let link_raw: str = feed_entry_link(doc, en, kind)
+        let url: str = if !entry_base.is_empty() && !link_raw.is_empty() {
+            match resolve_url(entry_base, link_raw) {
+                .Some(resolved) if is_public_url(resolved) => canonical_url(resolved)
+                _ => ""
+            }
+        } else {
+            ""
+        }
+        let guid: str = feed_entry_guid(doc, en, kind, url, title)
+        let author: str = feed_entry_author(doc, en, kind)
+        let published: Option<i64> = feed_entry_timestamp(doc, en, kind)
+        let summary_raw: str = if kind is .Rss {
+            match xml_first_child(doc, en, "description") {
+                .Some(n) => xml_collect_text(doc, n, options.max_snippet_bytes)
+                .None => ""
+            }
+        } else {
+            match xml_first_child(doc, en, "summary") {
+                .Some(n) => xml_collect_text(doc, n, options.max_snippet_bytes)
+                .None => ""
+            }
+        }
+        let content_blocks: Vec<str> = feed_collect_content_blocks(doc, en, kind, options.max_snippet_bytes)
+        let chosen_summary: str = if !summary_raw.is_empty() {
+            summary_raw.clone()
+        } else if !content_blocks.is_empty() {
+            content_blocks[0].clone()
+        } else {
+            ""
+        }
+        let description: str = plain_text(chosen_summary, DEFAULT_MAX_DESC_CHARS, options.max_snippet_bytes)
+        let rejections: Vec<MediaRejection> = []
+        let media_content: Vec<RawMediaItem> = feed_collect_media_content(doc, en)
+        let enclosures: Vec<RawMediaItem> = feed_collect_enclosures(doc, en, kind)
+        let thumbnails: Vec<RawMediaItem> = feed_collect_media_thumbnails(doc, en)
+        let entry_images: Vec<str> = feed_extract_images(media_content, enclosures, thumbnails, entry_base, options, mut rejections)
+        let entry_videos: Vec<str> = feed_extract_videos(media_content, enclosures, entry_base, options, mut rejections)
+        let media_url_base: str = if !url.is_empty() { url.clone() } else { entry_base.clone() }
+        let posters: Vec<str> = []
+        let video_page: str = ""
+        let inline_photos: Vec<str> = []
+        let inline_clips: Vec<str> = []
+        if chosen_summary.contains("<") {
+            let im: InlineMedia = extract_inline_media(chosen_summary, media_url_base, entry_base, options)
+            for pi in 0..im.images.len() {
+                if !html_contains_str(inline_photos, im.images[pi]) {
+                    inline_photos.push(im.images[pi].clone())
+                }
+            }
+            for vi in 0..im.videos.len() {
+                if !html_contains_str(inline_clips, im.videos[vi]) {
+                    inline_clips.push(im.videos[vi].clone())
+                }
+            }
+            if video_page.is_empty() && !im.video_page.is_empty() {
+                video_page = im.video_page
+            }
+            for si in 0..im.posters.len() {
+                if !html_contains_str(posters, im.posters[si]) {
+                    posters.push(im.posters[si].clone())
+                }
+            }
+            for ri in 0..im.rejections.len() {
+                rejections.push(im.rejections[ri])
+            }
+        }
+        let block_limit: u64 = if content_blocks.len() < DEFAULT_MAX_CONTENT_BLOCKS { content_blocks.len() } else { DEFAULT_MAX_CONTENT_BLOCKS }
+        for bi in 0..block_limit {
+            let blk: str = content_blocks[bi].clone()
+            if blk == chosen_summary || (!intake_contains_ci(blk, "<img") && !intake_contains_ci(blk, "<video")) {
+                continue
+            }
+            let im: InlineMedia = extract_inline_media(blk, media_url_base, entry_base, options)
+            for pi in 0..im.images.len() {
+                if !html_contains_str(inline_photos, im.images[pi]) {
+                    inline_photos.push(im.images[pi].clone())
+                }
+            }
+            for vi in 0..im.videos.len() {
+                if !html_contains_str(inline_clips, im.videos[vi]) {
+                    inline_clips.push(im.videos[vi].clone())
+                }
+            }
+            if video_page.is_empty() && !im.video_page.is_empty() {
+                video_page = im.video_page
+            }
+            for si in 0..im.posters.len() {
+                if !html_contains_str(posters, im.posters[si]) {
+                    posters.push(im.posters[si].clone())
+                }
+            }
+            for ri in 0..im.rejections.len() {
+                rejections.push(im.rejections[ri])
+            }
+        }
+        let img_keys: Vec<str> = []
+        for ii in 0..entry_images.len() {
+            img_keys.push(canonical_url(entry_images[ii]))
+        }
+        for pi in 0..inline_photos.len() {
+            let pkey: str = canonical_url(inline_photos[pi])
+            if !html_contains_str(img_keys, pkey) {
+                img_keys.push(pkey)
+                entry_images.push(inline_photos[pi].clone())
+            }
+        }
+        let filtered_images: Vec<str> = []
+        for ii in 0..entry_images.len() {
+            let ikey: str = canonical_url(entry_images[ii])
+            if html_contains_str(posters, ikey) {
+                rejections.push(MediaRejection { kind: .Image, reason: .Poster })
+            } else {
+                filtered_images.push(entry_images[ii].clone())
+            }
+        }
+        let vid_keys: Vec<str> = []
+        for vi in 0..entry_videos.len() {
+            vid_keys.push(canonical_url(entry_videos[vi]))
+        }
+        for vi in 0..inline_clips.len() {
+            let vkey: str = canonical_url(inline_clips[vi])
+            if !html_contains_str(vid_keys, vkey) {
+                vid_keys.push(vkey)
+                entry_videos.push(inline_clips[vi].clone())
+            }
+        }
+        let nitter_status: Option<NitterStatus> = if !url.is_empty() {
+            is_same_host_nitter_status(url, entry_base)
+        } else {
+            .None
+        }
+        drafts.push(EntryDraft {
+            guid
+            url
+            title
+            description
+            author
+            published
+            image_urls: filtered_images
+            video_urls: entry_videos
+            video_page
+            nitter_status
+            rejections
+        })
+    }
+    (kind, feed_title, feed_link, drafts, truncated)
+}
+
+priv fn feed_has_valid_identity(draft: EntryDraft) -> bool {
+    !draft.title.is_empty() && !draft.url.is_empty() && is_public_url(draft.url)
+}
+
+priv fn feed_build_claims(drafts: Vec<EntryDraft>, key: std.crypto.SipKey) -> (std.SecureMap<str, u64>, std.SecureMap<str, u64>) {
+    let image_claims: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let video_claims: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let pending_urls: std.SecureMap<str, u8> = std.SecureMap.with_key(key)
+    for i in 0..drafts.len() {
+        let d: view EntryDraft = drafts[i]
+        if !feed_has_valid_identity(drafts[i]) {
+            continue
+        }
+        if pending_urls.contains_str(d.url) {
+            continue
+        }
+        pending_urls.insert(d.url.clone(), 1)
+        let seen_img: std.SecureMap<str, u8> = std.SecureMap.with_key(key)
+        for ii in 0..d.image_urls.len() {
+            let ikey: str = canonical_url(d.image_urls[ii])
+            if !seen_img.contains_str(ikey) {
+                seen_img.insert(ikey.clone(), 1)
+                feed_increment_claim(mut image_claims, move ikey)
+            }
+        }
+        let seen_vid: std.SecureMap<str, u8> = std.SecureMap.with_key(key)
+        for vi in 0..d.video_urls.len() {
+            let vkey: str = canonical_url(d.video_urls[vi])
+            if !seen_vid.contains_str(vkey) {
+                seen_vid.insert(vkey.clone(), 1)
+                feed_increment_claim(mut video_claims, move vkey)
+            }
+        }
+    }
+    (image_claims, video_claims)
+}
+
+priv fn feed_filter_attributed(urls: Vec<str>, claims: std.SecureMap<str, u64>, limit: u64, kind: MediaKind, mut rejections: Vec<MediaRejection>) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let dropped_ambiguous: u64 = 0
+    for i in 0..urls.len() {
+        let key: str = canonical_url(urls[i])
+        if feed_claim_count(claims, key) == 1 {
+            if out.len() < limit {
+                out.push(urls[i].clone())
+            } else {
+                rejections.push(MediaRejection { kind, reason: .Limit })
+            }
+        } else {
+            dropped_ambiguous += 1
+            rejections.push(MediaRejection { kind, reason: .Ambiguous })
+        }
+    }
+    (out, dropped_ambiguous)
+}
+
+pub fn parse_feed(data: [u8], base_url: str, options: ParseOptions) -> Feed fails { IntakeError } {
+    if !is_public_url(base_url) || base_url.len() > DEFAULT_MAX_URL_BYTES {
+        fail IntakeError.InvalidBaseUrl
+    }
+    if data.len() > options.max_feed_bytes {
+        fail IntakeError.TooLarge
+    }
+    let fp: str = feed_fingerprint(data, base_url)
+    let doc: XmlDoc = xml_parse(data, options.max_feed_bytes, options)?
+    let (kind, title, link, drafts, truncated) = feed_parse_drafts(doc, base_url, options)?
+    let (image_claims, video_claims) = feed_build_claims(drafts, intake_default_sip_key())
+    let entries: Vec<Entry> = []
+    for i in 0..drafts.len() {
+        let d: view EntryDraft = drafts[i]
+        let rejs: Vec<MediaRejection> = d.rejections.clone()
+        let images: Vec<str> = if feed_has_valid_identity(drafts[i]) {
+            let (kept, _) = feed_filter_attributed(d.image_urls, image_claims, options.max_images, .Image, mut rejs)
+            kept
+        } else {
+            let out: Vec<str> = []
+            for ii in 0..d.image_urls.len() {
+                if out.len() < options.max_images {
+                    out.push(d.image_urls[ii].clone())
+                }
+            }
+            out
+        }
+        let videos: Vec<str> = if feed_has_valid_identity(drafts[i]) {
+            let (kept, _) = feed_filter_attributed(d.video_urls, video_claims, options.max_video_urls, .Video, mut rejs)
+            kept
+        } else {
+            let out: Vec<str> = []
+            for vi in 0..d.video_urls.len() {
+                if out.len() < options.max_video_urls {
+                    out.push(d.video_urls[vi].clone())
+                }
+            }
+            out
+        }
+        entries.push(Entry {
+            guid: d.guid.clone()
+            url: d.url.clone()
+            title: d.title.clone()
+            description: d.description.clone()
+            author: d.author.clone()
+            published: d.published
+            images
+            videos
+            video_page: d.video_page.clone()
+            nitter_status: d.nitter_status.clone()
+            rejections: rejs
+        })
+    }
+    Feed {
+        kind
+        title
+        link
+        base_url: base_url.clone()
+        fingerprint: fp
+        entries
+        truncated_entries: truncated
+    }
+}
+
+priv fn feed_sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b { return std.i64.MAX }
+    if b < 0 && a < std.i64.MIN - b { return std.i64.MIN }
+    a + b
+}
+
+priv fn feed_sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0 && a > std.i64.MAX + b { return std.i64.MAX }
+    if b > 0 && a < std.i64.MIN + b { return std.i64.MIN }
+    a - b
+}
+
+priv fn feed_sat_mul_i64(a: i64, b: i64) -> i64 {
+    if a <= 0 || b <= 0 { return 0 }
+    if a > std.i64.MAX / b { return std.i64.MAX }
+    a * b
+}
+
+pub fn ingest_feed(data: [u8], base_url: str, state: FeedState, now_unix: i64, mut dedup: DedupIndex, options: ParseOptions) -> IngestBatch fails { IntakeError } {
+    if !is_public_url(base_url) || base_url.len() > DEFAULT_MAX_URL_BYTES {
+        fail IntakeError.InvalidBaseUrl
+    }
+    if data.len() > options.max_feed_bytes {
+        fail IntakeError.TooLarge
+    }
+    let fp: str = feed_fingerprint(data, base_url)
+    if state.initialized && !state.fingerprint.is_empty() && state.fingerprint == fp {
+        return IngestBatch {
+            feed_kind: .Rss
+            feed_title: ""
+            fingerprint: fp
+            unchanged: true
+            items: []
+            counts: IngestCounts {}
+        }
+    }
+    let doc: XmlDoc = xml_parse(data, options.max_feed_bytes, options)?
+    let (kind, feed_title, _, drafts, _) = feed_parse_drafts(doc, base_url, options)?
+    let (image_claims, video_claims) = feed_build_claims(drafts, dedup.key)
+    let pending_urls: std.SecureMap<str, u8> = std.SecureMap.with_key(dedup.key)
+    let pending_statuses: std.SecureMap<str, u8> = std.SecureMap.with_key(dedup.key)
+    let items: Vec<IngestItem> = []
+    let counts = IngestCounts {}
+    let max_age_secs: i64 = feed_sat_mul_i64(options.max_age_hours, 3600)
+    let seen_ttl: i64 = if options.seen_ttl_secs < 0 { 0 } else { options.seen_ttl_secs }
+    let skew_secs: i64 = if options.future_skew_secs < 0 { 0 } else { options.future_skew_secs }
+    let expires_at: i64 = feed_sat_add_i64(now_unix, seen_ttl)
+    for i in 0..drafts.len() {
+        counts.seen_entries += 1
+        let d: view EntryDraft = drafts[i]
+        if !feed_has_valid_identity(drafts[i]) {
+            counts.skipped_invalid += 1
+            continue
+        }
+        if pending_urls.contains_str(d.url) {
+            counts.skipped_duplicate_batch += 1
+            continue
+        }
+        pending_urls.insert(d.url.clone(), 1)
+        if dedup.is_seen(state.feed_id, d.guid, d.url, now_unix) {
+            counts.skipped_duplicate_seen += 1
+            continue
+        }
+        if options.dedup_nitter_status_id {
+            if d.nitter_status is .Some(st) {
+                let sdigest: str = digest_nitter_status(st.host, st.status_id)
+                if pending_statuses.contains_str(sdigest) || dedup.is_seen_digest(sdigest, now_unix) {
+                    counts.skipped_duplicate_status += 1
+                    continue
+                }
+                pending_statuses.insert(sdigest, 1)
+            }
+        }
+        let published: i64 = d.published ?? now_unix
+        let item_state: ItemState = if published < feed_sat_sub_i64(now_unix, max_age_secs) || published > feed_sat_add_i64(now_unix, skew_secs) {
+            .Expired
+        } else if state.initialized {
+            .Queued
+        } else {
+            .Baseline
+        }
+        let rejs: Vec<MediaRejection> = d.rejections.clone()
+        let (images, drop_img) = feed_filter_attributed(d.image_urls, image_claims, options.max_images, .Image, mut rejs)
+        let (videos, drop_vid) = feed_filter_attributed(d.video_urls, video_claims, options.max_video_urls, .Video, mut rejs)
+        counts.dropped_ambiguous_images += drop_img
+        counts.dropped_ambiguous_videos += drop_vid
+        dedup.record(state.feed_id, d.guid, d.url, expires_at)
+        if options.dedup_nitter_status_id {
+            if d.nitter_status is .Some(st) {
+                dedup.record_status(st, expires_at)
+            }
+        }
+        counts.accepted += 1
+        match item_state {
+            .Baseline => counts.baseline += 1
+            .Queued => counts.queued += 1
+            .Expired => counts.expired += 1
+        }
+        items.push(IngestItem {
+            feed_id: state.feed_id
+            guid: d.guid.clone()
+            url: d.url.clone()
+            title: d.title.clone()
+            description: d.description.clone()
+            author: d.author.clone()
+            published
+            discovered: now_unix
+            state: item_state
+            images
+            videos
+            video_page: d.video_page.clone()
+            nitter_status: d.nitter_status.clone()
+            rejections: rejs
+        })
+    }
+    IngestBatch {
+        feed_kind: kind
+        feed_title
+        fingerprint: fp
+        unchanged: false
+        items
+        counts
+    }
+}

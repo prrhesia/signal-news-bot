@@ -1,0 +1,96 @@
+namespace replay
+
+test "one fresh watched post reaches one matching Signal request and receipt" {
+    let opts = intake.ParseOptions.default()
+    let state = intake.FeedState { feed_id: 7, initialized: true, fingerprint: "", last_base_url: "" }
+    let history = intake.DedupIndex.new()
+    let xml = r#"<rss version="2.0"><channel><title>Research</title><item><title>Lab releases model weights</title><link>https://social.example/lab/status/901</link><guid>entry1</guid></item></channel></rss>"#
+    let batch = intake.ingest_feed(std.bytes.of_str(xml), "https://social.example/lab/rss", state, 1798718400, mut history, opts)?
+    assert batch.counts.queued == 1
+    let post = batch.items[0]
+    assert post.nitter_status.is_some()
+    let group = std.enc.base64_str(Vec.filled<u8>(32, 3), .Standard)
+    let scope = signalwire.scope.SignalScope { group_id: group.clone(), account_selector: "fixture" }
+    let message = signalwire.formatting.notice("🧠 — ${post.title}", post.url)
+    let request = signalwire.rpc.SendGroupRequest.text(group, message)
+    let rpc = signalwire.rpc.build_send_group_request("42", scope, "fixture", false, request)?
+    assert rpc.body_json.contains("Lab releases model weights")
+    assert rpc.body_json.contains("social.example/lab/status/901")
+    let response = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"42","result":{"timestamp":1798718401000,"results":[{"type":"SUCCESS"}]}}"#)
+    assert signalwire.rpc.parse_receipt_response_for(response, 200, false, .Some("42")) is .Confirmed { .. }
+    assert signalwire.rpc.parse_receipt_response_for(response, 200, false, .Some("43")) is .Uncertain { .. }
+    let retry = intake.ingest_feed(std.bytes.of_str(xml), "https://social.example/lab/rss", state, 1798718460, mut history, opts)?
+    assert retry.counts.queued == 0
+}
+
+test "partial and not sent receipts enforce rolling slot invariants" {
+    let ledger = signalwire.receipt.SendAttemptLedger.new()
+    let group = std.enc.base64_str(Vec.filled<u8>(32, 4), .Standard)
+    let .Some((s1, _)) = ledger.reserve(group.clone(), "+12025550123", 10, 1, false, 1798718400) else { assert false }
+    let partial_resp = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"7","result":{"timestamp":1798718400100,"results":[{"type":"SUCCESS"},{"type":"NETWORK_FAILURE"}]}}"#)
+    let partial = signalwire.rpc.parse_receipt_response_for(partial_resp, 200, false, .Some("7"))
+    let d1 = ledger.finish(s1, partial, 1798718400)
+    assert d1.item_state == .Uncertain && !d1.release_slot && d1.record_receipt && !d1.retry_automatically
+    assert ledger.reserve(group.clone(), "+12025550123", 11, 1, false, 1798718410) == .None
+    assert ledger.used_in_window(group.clone(), "+12025550123", 1798721999) == 1
+    assert ledger.used_in_window(group.clone(), "+12025550123", 1798722000) == 0
+
+    let .Some((s2, _)) = ledger.reserve(group.clone(), "+12025550123", 12, 1, false, 1798722001) else { assert false }
+    let d2 = ledger.finish(s2, .NotSent { reason: "connect refused" }, 1798722001)
+    assert d2.release_slot && !d2.record_receipt && !d2.retry_automatically
+    assert ledger.used_in_window(group, "+12025550123", 1798722001) == 0
+}
+
+test "sse split frame bad comment and future skew replay saturation stay safe" {
+    let group = std.enc.base64_str(Vec.filled<u8>(32, 9), .Standard)
+    let accounts = signalwire.scope.AccountDirectory.new("+12025550123")
+    let groups = Vec.new<signalwire.scope.GroupRouteConfig>()
+    groups.push(signalwire.scope.GroupRouteConfig {
+        profile_id: "G1"
+        scope: signalwire.scope.SignalScope { group_id: group.clone(), account_selector: "+12025550123" }
+        enabled: true
+        removed: false
+        members_enabled: true
+        topic_feedback: false
+        story_mute: false
+        reply_cleanup: false
+        maintenance: false
+    })
+    let admin = signalwire.scope.AdminConfig.new(false, "")
+    let replay_guard = signalwire.sse.ReplayGuard.with_limits(1, 604800)
+    let parser = signalwire.sse.SseParser.new()
+    let bad_comment = Vec.new<u8>()
+    bad_comment.push(58u8)
+    bad_comment.push(0xFFu8)
+    bad_comment.push(13u8)
+    bad_comment.push(10u8)
+    let _ = parser.feed(bad_comment.view_of())
+    let payload = "id: 55\r\ndata: {\"account\":\"+12025550123\",\"envelope\":{\"sourceUuid\":\"u1\",\"timestamp\":1798718999000,\"dataMessage\":{\"groupInfo\":{\"groupId\":\"$group\"},\"message\":\"/status\"}}}\r\n\r\n"
+    let raw = std.bytes.of_str(payload)
+    let events = Vec.new<signalwire.sse.SseEvent>()
+    for i in 0..raw.len() {
+        let emitted = parser.feed(raw.view_of()[i..i + 1])
+        for ev in move emitted {
+            events.push(ev)
+        }
+    }
+    assert events.len() == 1
+    assert parser.last_event_header() == .Some("55")
+    assert signalwire.sse.route_hub_event(events[0].data, groups.view_of(), accounts, mut admin, 1798718400000, mut replay_guard) is .Accepted(.GroupCommand { .. })
+    assert signalwire.sse.route_hub_event(events[0].data, groups.view_of(), accounts, mut admin, 1798719001000, mut replay_guard) == .Dropped(.DuplicateReplay)
+    assert !replay_guard.claim_with_event("flood", 1798719600, 1798719600)
+    assert replay_guard.claim_with_event("after", 1798720200, 1798720200)
+}
+
+test "unsafe feed credentials and emoji dos inputs are rejected before rpc" {
+    let opts = intake.ParseOptions.default()
+    let state = intake.FeedState { feed_id: 8, initialized: true, fingerprint: "", last_base_url: "" }
+    let history = intake.DedupIndex.new()
+    let xml = r#"<rss version="2.0"><channel><title>Feed</title><item><title>Bad link</title><link>https://user:pass@example.com/item</link><guid>u1</guid></item></channel></rss>"#
+    let batch = intake.ingest_feed(std.bytes.of_str(xml), "https://example.com/rss", state, 1798718400, mut history, opts)?
+    assert batch.counts.queued == 0
+    assert batch.counts.skipped_invalid == 1
+    assert signalwire.formatting.emoji_parts(std.text.repeat("🧠", 65)) == .None
+    assert signalwire.formatting.emoji_parts("‼") == .None
+    assert signalwire.formatting.emoji_parts("🧠 🔎") is .Some(_)
+}

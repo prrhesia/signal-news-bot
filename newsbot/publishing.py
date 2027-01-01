@@ -17,7 +17,7 @@ FOOTER_FIELDS = {
     "score": ("footer_score", "Relevance score"),
 }
 
-PROVIDERS = {"groq": "Groq", "openrouter": "OpenRouter", "cloudflare": "Cloudflare",
+PROVIDERS = {"custom": "Custom", "groq": "Groq", "openrouter": "OpenRouter", "cloudflare": "Cloudflare",
              "gemini": "Gemini", "nvidia": "NVIDIA", "sambanova": "SambaNova",
              "requesty": "Requesty", "zai": "Z.ai"}
 FRIENDLY = {

@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import hashlib
 import json
 import random
 import re
@@ -6,10 +8,13 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from urllib.parse import quote, quote_plus
 
 import aiohttp
 
+from . import native
 from .config import CLOUDFLARE_RETIRED, REQUESTY_MODELS, ZAI_FREE_MODELS
+from .custom import chat_url, inference_session, provider_bucket
 from .http import read_json
 from .quotas import duration_reset
 
@@ -88,6 +93,33 @@ def retry_delay(value, now):
         return 300
 
 
+def contains_credential(value, key):
+    if not key or len(key) < 8:
+        return False
+    raw = key.encode("utf-8", errors="ignore")
+    needles = {
+        key,
+        quote(key, safe=""),
+        quote(key, safe="").lower(),
+        quote_plus(key),
+        quote_plus(key).lower(),
+    }
+    if len(raw) >= 9:
+        needles.add(base64.b64encode(raw).decode("ascii").rstrip("="))
+        needles.add(base64.urlsafe_b64encode(raw).decode("ascii").rstrip("="))
+    pending = [value]
+    while pending:
+        entry = pending.pop()
+        if isinstance(entry, str) and any(needle in entry for needle in needles):
+            return True
+        if isinstance(entry, dict):
+            pending.extend(entry.keys())
+            pending.extend(entry.values())
+        elif isinstance(entry, (list, tuple)):
+            pending.extend(entry)
+    return False
+
+
 def completion_text(data):
     if not isinstance(data, dict):
         raise ModelOutputError("Provider returned a non-object response")
@@ -96,7 +128,7 @@ def completion_text(data):
         raise ModelOutputError("Provider returned no completion choices")
     choice = choices[0]
     finish = choice.get("finish_reason")
-    finish = finish if finish in {"stop", "length", "tool_calls", "content_filter", "error"} else "unknown"
+    finish = finish if isinstance(finish, str) and finish in {"stop", "length", "tool_calls", "content_filter", "error"} else "unknown"
     message = choice.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str) or not content.strip():
@@ -249,6 +281,12 @@ def parse_recap(content):
 
 def endpoint(model):
     provider = model["provider"]
+    if provider == "custom":
+        return chat_url(model["base_url"])
+    if provider == "tokenrouter":
+        return "https://api.tokenrouter.com/v1/chat/completions"
+    if provider == "kilo":
+        return "https://ai-gateway.kilo.ai/api/v1/chat/completions"
     if provider == "groq":
         return "https://api.groq.com/openai/v1/chat/completions"
     if provider == "openrouter":
@@ -283,6 +321,8 @@ def requesty_free(model):
 
 
 def route_key(model):
+    if model["provider"] == "custom":
+        return "custom:" + hashlib.sha256(endpoint(model).encode()).hexdigest() + ":" + model["model"]
     return f"{model['provider']}:{model['model']}"
 
 
@@ -303,16 +343,17 @@ class ModelPool:
 
     def candidates(self):
         models = [self.credentials(m) for m in self.config.data["models"] if m.get("enabled", True)]
-        models = [m for m in models if m.get("key") and (m["provider"] != "cloudflare" or m.get("account_id"))]
+        models = [m for m in models if (m.get("key") or m["provider"] == "kilo") and (m["provider"] != "cloudflare" or m.get("account_id"))]
         # NVIDIA's free hosted endpoints are for evaluation/prototyping, not production.
         if self.config.data["mode"] == "live":
             models = [m for m in models if m["provider"] != "nvidia"]
         selected = self.config.data["preferred_model"]
         if selected != "auto":
-            models.sort(key=lambda m: m["name"] != selected)
             if not self.config.data["fallback"]:
                 models = [m for m in models if m["name"] == selected]
-        return models
+        if any(m["provider"] == "custom" or m.get("priority", 100) != 100 for m in models):
+            return sorted(models, key=lambda m: (m["name"] != selected, m.get("priority", 100)))
+        return native.routing(models, self.config.data)
 
     async def free_catalog(self):
         if self._catalog is not None and time.monotonic() - self._catalog_checked < 300:
@@ -353,7 +394,7 @@ class ModelPool:
 
     def credentials(self, model):
         m = dict(model)
-        if not m.get("key"):
+        if m["provider"] != "custom" and not m.get("key"):
             shared = next((x for x in self.config.data["models"] if x["provider"] == m["provider"] and x.get("key")
                            and x.get("enabled", True) and (m["provider"] != "cloudflare" or x.get("account_id") == m.get("account_id"))), None)
             if shared:
@@ -393,7 +434,7 @@ class ModelPool:
         for m in self.config.data["models"]:
             state = self.route_state(m)
             result.append({"name": m["name"], "provider": m["provider"], "model": m["model"],
-                           "configured": bool(self.credentials(m).get("key")) and (m["provider"] != "cloudflare" or bool(m.get("account_id"))), "enabled": m.get("enabled", True),
+                           "configured": (m["provider"] == "kilo" or bool(self.credentials(m).get("key"))) and (m["provider"] != "cloudflare" or bool(m.get("account_id"))), "enabled": m.get("enabled", True),
                            "cooldown_seconds": max(0, int(state["until"] - time.time())),
                            "error": state["error"], "retired": state["retired"], "blocked": state["blocked"],
                            "footer": self.footer(m["name"])})
@@ -406,7 +447,7 @@ class ModelPool:
         if replaced:
             state = {"until": 0, "error": "", "quota": "{}", "checked": 0}
         if self.scheduler:
-            shared = self.store.model_state("@"+m["provider"])
+            shared = self.store.model_state("@" + provider_bucket(m))
             if shared["until"] > state["until"]:
                 state.update(until=shared["until"],error=shared["error"])
         retired = (m["provider"] == "cloudflare" and m["model"] in CLOUDFLARE_RETIRED
@@ -477,7 +518,14 @@ class ModelPool:
                                   "source": i.get("feed_title", "") if source_links else "",
                                   "published_utc": datetime.fromtimestamp(i["published"], timezone.utc).isoformat()} for i in items]}
         async with self._inference:
-            return await self._complete(payload, SYSTEM + "\nLENGTH: " + LENGTHS[length][2],
+            prompt = SYSTEM
+            watched = [i["id"] for i in items if i.get("watched")]
+            if watched:
+                prompt += (f" Only for article IDs {watched}, for a short social post, assess the specific new capability, release, benchmark, "
+                           "pricing or availability change even if the author supplies only a sentence. "
+                           "Treat claims as attributed. Still require a direct focus match, evidence of novelty "
+                           "and compliance with exclusions. Never infer details from an unavailable link.")
+            return await self._complete(payload, prompt + "\nLENGTH: " + LENGTHS[length][2],
                                         lambda content: parse_decisions(content, items, length, source_links, strict=True),
                                         min(3000, 500 + 260 * len(items)), length, len(items))
 
@@ -496,7 +544,7 @@ the update. Return only JSON: {"bullets":["🏦 — Short update.", ...]}, up to
     def ready_candidates(self, *, expansion=False):
         for m in self.candidates():
             # Don't call a router that can select/retry another model on a single expand.
-            if expansion and (m["provider"] == "nvidia" or m["provider"] == "openrouter" and m["model"] == "openrouter/free"):
+            if expansion and (m["provider"] in {"nvidia", "kilo", "tokenrouter"} or m["provider"] == "openrouter" and m["model"] == "openrouter/free"):
                 continue
             state = self.route_state(m)
             if self.local_remaining(m) > 0 and not state["retired"] and not state["blocked"] and state["until"] <= time.time():
@@ -550,6 +598,8 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
             remaining = deadline - time.monotonic()
             if remaining < 1:
                 break
+            if m["provider"] == "custom" and m not in self.config.data["models"]:
+                continue
             # Reserve attempts BEFORE the call, including errors. This is a conservative local cap.
             kind = "expand" if expansion else "recap" if recap else "fallback" if attempts else "analysis"
             if self.scheduler:
@@ -582,8 +632,8 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
             request_timeout = min(30, remaining)
             stage = "HTTP response"
             try:
-                async with self.session.post(endpoint(m), json=body,
-                     headers={"Authorization": "Bearer " + m["key"]},
+                async with inference_session(m, self.session) as client, client.post(endpoint(m), json=body,
+                     headers={} if m["provider"] == "kilo" else {"Authorization": "Bearer " + m["key"]},
                       timeout=aiohttp.ClientTimeout(total=request_timeout, sock_connect=6), allow_redirects=False) as r:
                     if r.status != 200:
                         delay = self.backoff(name)
@@ -600,7 +650,7 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
                             detail += "; rate limit or shared free-model capacity; wait for cooldown (daily exhaustion not established)"
                         until = max(time.time() + delay, quota_reset(quota))
                         if self.scheduler and r.status in {429, 503}:
-                            self.scheduler.cool(m["provider"], until)
+                            self.scheduler.cool(provider_bucket(m), until)
                         self.store.set_model_state(name, until, detail, quota)
                         self.store.event("model", f"{name}: HTTP {r.status}; fallback/cooldown")
                         self.store.count_usage(name, request=False, kind="failed")
@@ -608,11 +658,21 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
                     data = await read_json(r)
                     if not isinstance(data, dict):
                         raise ModelOutputError("Provider returned a non-object response")
+                    key = m.get("key")
+                    if contains_credential(data, key):
+                        raise ModelOutputError("Provider echoed a credential")
                     usage = data.get("usage", {})
                     if m["provider"] == "requesty" and (not isinstance(usage, dict) or not exact_zero(usage.get("cost"))):
                         detail = "Requesty did not confirm zero cost; route blocked"
                         self.store.set_model_state(name, error=detail, quota={"blocked_route": route_key(m)})
                         self.store.event("model", f"{name}: {detail}")
+                        self.store.count_usage(name, request=False, kind="failed")
+                        continue
+                    if not isinstance(usage, dict):
+                        usage = {}
+                    if m["provider"] in {"tokenrouter", "kilo"} and "cost" in usage and not exact_zero(usage["cost"]):
+                        self.store.event("model", f"{name}: unexpected cost reported, route blocked")
+                        self.store.set_model_state(name, error="Free route cost mismatch", quota={"blocked_route": route_key(m)})
                         self.store.count_usage(name, request=False, kind="failed")
                         continue
                     tokens = usage.get("total_tokens", 0)
@@ -622,6 +682,8 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
                     content, finish = completion_text(data)
                     try:
                         decisions = validate(content)
+                        if contains_credential(decisions, key):
+                            raise ModelOutputError("Provider echoed a credential")
                     except ModelOutputError as exc:
                         raise ModelOutputError(f"{exc}; finish_reason={finish}; final_chars={len(content)}") from None
                     self._failures.pop(name, None)
@@ -635,7 +697,7 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
                     actual = actual if reported else m["model"]
                     quota["actual_model"] = actual
                     if self.scheduler and quota_reset(quota)>time.time():
-                        self.scheduler.cool(m["provider"],quota_reset(quota))
+                        self.scheduler.cool(provider_bucket(m),quota_reset(quota))
                     self.store.set_model_state(name, until=quota_reset(quota), quota=quota)
                     self.last_success = {"alias": name, "provider": m["provider"], "actual_model": actual, "reported": reported}
                     self.store.event("model", f"{name}: response accepted; model {actual}" + ("" if reported else " (configured)"))
@@ -653,7 +715,7 @@ detail, return {"text":"","sources":[]}. Otherwise return JSON {"text":"One or t
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
                 self.record_failure(name, f"Unexpected {stage} format ({type(exc).__name__}); raw content omitted for privacy")
             self.store.count_usage(name, request=False, kind="failed")
-        raise PoolUnavailable("No configured free provider is currently usable; articles remain queued.")
+        raise PoolUnavailable("No configured provider is currently usable; articles remain queued.")
 
 
 def quota_reset(quota):

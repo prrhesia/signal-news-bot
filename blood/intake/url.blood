@@ -1,0 +1,685 @@
+namespace intake
+
+priv fn url_strip_brackets(host: str) -> str {
+    let len: u64 = host.len()
+    if len >= 2 && host.byte(0) == '[' && host.byte(len - 1) == ']' {
+        let inner: view str = host[1..len - 1]
+        return inner.to_owned()
+    }
+    host.clone()
+}
+
+priv fn url_strip_trailing_dot(host: str) -> str {
+    let end: u64 = loop (i: u64 = host.len()) {
+        if i == 0 || host.byte(i - 1) != '.' {
+            break i
+        }
+        continue(i - 1)
+    }
+    if end == host.len() {
+        return host.clone()
+    }
+    let inner: view str = host[0..end]
+    inner.to_owned()
+}
+
+priv fn url_is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn url_is_numeric_like_label(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if s.len() >= 2 && s.byte(0) == '0' && (s.byte(1) == 'x' || s.byte(1) == 'X') {
+        if s.len() == 2 {
+            return false
+        }
+        for i in 2..s.len() {
+            if !std.text.is_ascii_hexdigit(s.byte(i)) {
+                return false
+            }
+        }
+        return true
+    }
+    url_is_all_digits(s)
+}
+
+priv fn url_parse_ipv4(s: str) -> Option<[u8; 4]> {
+    let mut_out: [u8; 4] = [0, 0, 0, 0]
+    let len: u64 = s.len()
+    if len < 7 || len > 15 {
+        return .None
+    }
+    loop (i: u64 = 0, part: u64 = 0) {
+        if part >= 4 {
+            if i == len {
+                break .Some(mut_out)
+            }
+            break .None
+        }
+        let start: u64 = i
+        let end: u64 = loop (j: u64 = start) {
+            if j >= len || s.byte(j) == '.' {
+                break j
+            }
+            continue(j + 1)
+        }
+        let seg_len: u64 = end - start
+        if seg_len == 0 || seg_len > 3 {
+            break .None
+        }
+        if seg_len > 1 && s.byte(start) == '0' {
+            break .None
+        }
+        let val: u64 = loop (k: u64 = start, acc: u64 = 0) {
+            if k >= end {
+                break acc
+            }
+            let b: u8 = s.byte(k)
+            if !std.text.is_ascii_digit(b) {
+                return .None
+            }
+            continue(k + 1, acc * 10 + (b - '0').to_u64())
+        }
+        if val > 255 {
+            break .None
+        }
+        mut_out[part] = val.to_u8()
+        if part < 3 {
+            if end >= len || s.byte(end) != '.' {
+                break .None
+            }
+            continue(end + 1, part + 1)
+        }
+        if end != len {
+            break .None
+        }
+        continue(end, part + 1)
+    }
+}
+
+priv fn url_looks_like_obfuscated_ipv4(host: str) -> bool {
+    let trimmed: str = url_strip_trailing_dot(host)
+    if trimmed.is_empty() {
+        return false
+    }
+    let parts: Vec<str> = trimmed.split(".")
+    if parts.is_empty() || parts.len() > 4 {
+        return false
+    }
+    for i in 0..parts.len() {
+        if !url_is_numeric_like_label(parts[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn url_is_public_ipv4(o: [u8; 4]) -> bool {
+    let a: u8 = o[0]
+    let b: u8 = o[1]
+    let c: u8 = o[2]
+    if a == 0 || a == 10 || a == 127 || a >= 224 {
+        return false
+    }
+    if a == 100 && b >= 64 && b <= 127 {
+        return false
+    }
+    if a == 169 && b == 254 {
+        return false
+    }
+    if a == 172 && b >= 16 && b <= 31 {
+        return false
+    }
+    if a == 192 && b == 0 && (c == 0 || c == 2) {
+        return false
+    }
+    if a == 192 && b == 168 {
+        return false
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return false
+    }
+    if a == 198 && b == 51 && c == 100 {
+        return false
+    }
+    if a == 203 && b == 0 && c == 113 {
+        return false
+    }
+    true
+}
+
+priv fn url_parse_hex_group(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 {
+        return .None
+    }
+    loop (i: u64 = 0, acc: u32 = 0) {
+        if i >= s.len() {
+            break .Some(acc.to_u16())
+        }
+        match std.enc.hex_nibble(s.byte(i)) {
+            .Some(n) => continue(i + 1, acc * 16 + n.to_u32())
+            .None => break .None
+        }
+    }
+}
+
+priv fn url_parse_ipv6_side(s: str) -> Option<(Vec<u16>, bool)> {
+    let groups: Vec<u16> = []
+    if s.is_empty() {
+        return .Some((groups, false))
+    }
+    let parts: Vec<str> = s.split(":")
+    for i in 0..parts.len() {
+        let p: str = parts[i].clone()
+        if p.contains(".") {
+            if i + 1 != parts.len() {
+                return .None
+            }
+            let .Some(v4) = url_parse_ipv4(p) else { return .None }
+            groups.push((v4[0].to_u16() << 8) | v4[1].to_u16())
+            groups.push((v4[2].to_u16() << 8) | v4[3].to_u16())
+            return .Some((groups, true))
+        }
+        let .Some(g) = url_parse_hex_group(p) else { return .None }
+        groups.push(g)
+    }
+    .Some((groups, false))
+}
+
+priv fn url_parse_ipv6(s: str) -> Option<[u16; 8]> {
+    if s.is_empty() || s.contains("%") || s.contains(" ") {
+        return .None
+    }
+    let out: [u16; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let dcolon: Option<u64> = (try std.text.find(s, "::")).ok()
+    match dcolon {
+        .Some(pos) => {
+            if (try std.text.find_from(s, "::", pos + 2)).ok() is .Some(_) {
+                return .None
+            }
+            let left_view: view str = s[0..pos]
+            let right_view: view str = s[pos + 2..s.len()]
+            let left_s: str = left_view.to_owned()
+            let right_s: str = right_view.to_owned()
+            let .Some((left, left_v4)) = url_parse_ipv6_side(left_s) else { return .None }
+            if left_v4 && !right_s.is_empty() {
+                return .None
+            }
+            let .Some((right, _)) = url_parse_ipv6_side(right_s) else { return .None }
+            if left.len() + right.len() >= 8 {
+                return .None
+            }
+            for i in 0..left.len() {
+                out[i] = left[i]
+            }
+            let rstart: u64 = 8 - right.len()
+            for i in 0..right.len() {
+                out[rstart + i] = right[i]
+            }
+            .Some(out)
+        }
+        .None => {
+            let .Some((groups, _)) = url_parse_ipv6_side(s) else { return .None }
+            if groups.len() != 8 {
+                return .None
+            }
+            for i in 0..8 {
+                out[i] = groups[i]
+            }
+            .Some(out)
+        }
+    }
+}
+
+priv fn url_is_public_ipv6(g: [u16; 8]) -> bool {
+    let all_zero_0_4: bool = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0
+    if all_zero_0_4 && g[5] == 0 {
+        return false
+    }
+    if all_zero_0_4 && g[5] == 0xFFFF {
+        let v4: [u8; 4] = [
+            (g[6] >> 8).to_u8(),
+            (g[6] & 0xFF).to_u8(),
+            (g[7] >> 8).to_u8(),
+            (g[7] & 0xFF).to_u8(),
+        ]
+        return url_is_public_ipv4(v4)
+    }
+    if g[0] == 0x0064 && g[1] == 0xFF9B && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 {
+        return false
+    }
+    if g[0] == 0x0064 && g[1] == 0xFF9B && g[2] == 0x0001 {
+        return false
+    }
+    if g[0] == 0x0100 && g[1] == 0 && g[2] == 0 && g[3] == 0 {
+        return false
+    }
+    if g[0] == 0x2001 && g[1] == 0 {
+        return false
+    }
+    if g[0] == 0x2001 && g[1] == 0x0002 && g[2] == 0 {
+        return false
+    }
+    if g[0] == 0x2001 && (g[1] >= 0x0010 && g[1] <= 0x002F) {
+        return false
+    }
+    if g[0] == 0x2001 && g[1] == 0x0DB8 {
+        return false
+    }
+    if g[0] == 0x2002 {
+        let v4: [u8; 4] = [
+            (g[1] >> 8).to_u8(),
+            (g[1] & 0xFF).to_u8(),
+            (g[2] >> 8).to_u8(),
+            (g[2] & 0xFF).to_u8(),
+        ]
+        return url_is_public_ipv4(v4)
+    }
+    if (g[0] & 0xFE00) == 0xFC00 {
+        return false
+    }
+    if (g[0] & 0xFFC0) == 0xFE80 {
+        return false
+    }
+    if (g[0] & 0xFF00) == 0xFF00 {
+        return false
+    }
+    if (g[0] & 0xE000) != 0x2000 {
+        return false
+    }
+    true
+}
+
+pub fn is_public_ip(host: str) -> bool {
+    let bare: str = url_strip_brackets(host)
+    if bare.contains(":") {
+        match url_parse_ipv6(bare) {
+            .Some(g) => url_is_public_ipv6(g)
+            .None => false
+        }
+    } else {
+        match url_parse_ipv4(bare) {
+            .Some(v4) => url_is_public_ipv4(v4)
+            .None => false
+        }
+    }
+}
+
+priv fn url_is_public_host(raw_host: str) -> bool {
+    if raw_host.is_empty() {
+        return false
+    }
+    let bare: str = url_strip_brackets(raw_host)
+    if bare.is_empty() || bare.contains("%") || intake_has_unicode_space(bare) {
+        return false
+    }
+    if bare.contains(":") {
+        return match url_parse_ipv6(bare) {
+            .Some(g) => url_is_public_ipv6(g)
+            .None => false
+        }
+    }
+    if url_parse_ipv4(bare) is .Some(v4) {
+        return url_is_public_ipv4(v4)
+    }
+    if url_looks_like_obfuscated_ipv4(bare) {
+        return false
+    }
+    let lower: str = std.text.ascii_lower_str(url_strip_trailing_dot(bare))
+    if lower.is_empty() || !lower.contains(".") || lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".localhost") || lower.ends_with(".internal") || lower.ends_with(".home.arpa") {
+        return false
+    }
+    if lower.contains("@") || lower.contains("\\") || lower.contains("/") || lower.contains("?") || lower.contains("#") {
+        return false
+    }
+    true
+}
+
+priv fn url_has_raw_userinfo(raw: str) -> bool {
+    let scheme_end: Option<u64> = (try std.text.find(raw, "://")).ok()
+    let .Some(pos) = scheme_end else { return false }
+    let start: u64 = pos + 3
+    loop (i: u64 = start) {
+        if i >= raw.len() {
+            break false
+        }
+        let b: u8 = raw.byte(i)
+        if b == '@' {
+            break true
+        }
+        if b == '/' || b == '?' || b == '#' || b == '\\' {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn url_has_raw_fragment(raw: str) -> bool {
+    raw.contains("#")
+}
+
+priv fn url_has_raw_backslash_in_authority(raw: str) -> bool {
+    let scheme_end: Option<u64> = (try std.text.find(raw, "://")).ok()
+    let .Some(pos) = scheme_end else { return false }
+    loop (i: u64 = pos + 3) {
+        if i >= raw.len() {
+            break false
+        }
+        let b: u8 = raw.byte(i)
+        if b == '\\' {
+            break true
+        }
+        if b == '/' || b == '?' || b == '#' {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn is_public_url(raw: str) -> bool {
+    if raw.is_empty() || intake_has_unicode_space(raw) || url_has_raw_userinfo(raw) || url_has_raw_backslash_in_authority(raw) {
+        return false
+    }
+    let parsed: std.url.Url = (try std.url.parse(raw)).ok() ?? { return false }
+    let scheme: str = std.text.ascii_lower_str(parsed.scheme)
+    if scheme != "http" && scheme != "https" {
+        return false
+    }
+    if !parsed.userinfo.is_empty() {
+        return false
+    }
+    match parsed.port {
+        .Some(p) => {
+            if p != 80 && p != 443 {
+                return false
+            }
+        }
+        .None => {}
+    }
+    if !url_is_public_host(parsed.host) {
+        return false
+    }
+    true
+}
+
+priv fn url_is_secret_key(key: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(key)
+    if lower.starts_with("x-amz-") || lower.starts_with("x-goog-") {
+        return true
+    }
+    let compact = std.text.Builder.with_capacity(lower.len())
+    for i in 0..lower.len() {
+        let b: u8 = lower.byte(i)
+        if b < 128 && std.text.is_ascii_alnum(b) {
+            compact.push_byte(b)
+        }
+    }
+    let norm: str = compact.finish()
+    norm == "key"
+        || norm == "apikey"
+        || norm == "accesskey"
+        || norm == "awsaccesskeyid"
+        || norm == "token"
+        || norm == "accesstoken"
+        || norm == "authtoken"
+        || norm == "idtoken"
+        || norm == "oauthtoken"
+        || norm == "password"
+        || norm == "pass"
+        || norm == "secret"
+        || norm == "clientsecret"
+        || norm == "privatekey"
+        || norm == "auth"
+        || norm == "bearer"
+        || norm == "jwt"
+        || norm == "hmac"
+        || norm == "sig"
+        || norm == "sas"
+        || norm == "sv"
+        || norm == "se"
+        || norm == "sp"
+        || norm == "signature"
+        || norm == "oauthsignature"
+        || norm == "credential"
+        || norm == "session"
+        || norm == "sessionid"
+        || norm == "sessionkey"
+}
+
+priv fn url_is_tracking_key(key: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(key)
+    lower.starts_with("utm_") || lower == "fbclid" || lower == "gclid"
+}
+
+priv fn url_decode_form_lossy(raw: str) -> str {
+    let s: str = ""
+    std.enc.push_percent_decode_form_lossy(mut s, raw)
+    s
+}
+
+priv fn url_parse_raw_query_pairs(query: str) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    if query.is_empty() {
+        return pairs
+    }
+    let normalized: str = query.replace(";", "&")
+    let parts: Vec<str> = normalized.split("&")
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        if part.is_empty() {
+            continue
+        }
+        match (try std.text.split_once(part, "=")).ok() {
+            .Some(pair) => {
+                pairs.push((url_decode_form_lossy(pair.before), url_decode_form_lossy(pair.after)))
+            }
+            .None => {
+                pairs.push((url_decode_form_lossy(part), ""))
+            }
+        }
+    }
+    pairs
+}
+
+pub fn is_signalled_feed_url(raw: str) -> bool {
+    if raw.len() > DEFAULT_MAX_URL_BYTES || intake_has_unicode_space(raw) || url_has_raw_fragment(raw) {
+        return false
+    }
+    if !is_public_url(raw) {
+        return false
+    }
+    let parsed: std.url.Url = (try std.url.parse(raw)).ok() ?? { return false }
+    if parsed.fragment is .Some(_) {
+        return false
+    }
+    if parsed.query is .Some(q) {
+        let pairs: Vec<(str, str)> = url_parse_raw_query_pairs(q)
+        for i in 0..pairs.len() {
+            if url_is_secret_key(pairs[i].0) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn url_format_authority(scheme: str, host: str, port: Option<u16>) -> str {
+    let lower_host: str = std.text.ascii_lower_str(host)
+    let out: str = if lower_host.contains(":") && !lower_host.starts_with("[") {
+        "[$lower_host]"
+    } else {
+        lower_host
+    }
+    match port {
+        .Some(p) => {
+            if (scheme == "http" && p == 80) || (scheme == "https" && p == 443) {
+                out
+            } else {
+                "$out:$p"
+            }
+        }
+        .None => out
+    }
+}
+
+pub fn canonical_url(raw: str) -> str {
+    let parsed: std.url.Url = (try std.url.parse(raw)).ok() ?? { return "" }
+    let scheme: str = std.text.ascii_lower_str(parsed.scheme)
+    let authority: str = url_format_authority(scheme, parsed.host, parsed.port)
+    let out: str = "$scheme://$authority${parsed.path}"
+    if parsed.query is .Some(q) {
+        let pairs: Vec<(str, str)> = url_parse_raw_query_pairs(q)
+        let kept_q: str = ""
+        loop (i: u64 = 0, first: bool = true) {
+            if i >= pairs.len() {
+                break
+            }
+            let key: str = pairs[i].0.clone()
+            let val: str = pairs[i].1.clone()
+            if url_is_tracking_key(key) {
+                continue(i + 1, first)
+            }
+            if !first {
+                kept_q.push("&")
+            }
+            std.url.encode_form(mut kept_q, key)
+            kept_q.push("=")
+            std.url.encode_form(mut kept_q, val)
+            continue(i + 1, false)
+        }
+        if !kept_q.is_empty() {
+            out.push("?")
+            out.push(kept_q)
+        }
+    }
+    out
+}
+
+pub fn resolve_url(base: str, reference: str) -> Option<str> {
+    if base.is_empty() {
+        return .None
+    }
+    let trimmed: str = reference.trim()
+    if trimmed.is_empty() {
+        let parsed: std.url.Url = (try std.url.parse(base)).ok() ?? { return .None }
+        return .Some(parsed.href())
+    }
+    if intake_has_unicode_space(trimmed) {
+        return .None
+    }
+    let resolved: std.url.Url = (try std.url.resolve(base, trimmed)).ok() ?? { return .None }
+    .Some(resolved.href())
+}
+
+pub fn url_host_lower(raw: str) -> Option<str> {
+    let parsed: std.url.Url = (try std.url.parse(raw)).ok() ?? { return .None }
+    .Some(std.text.ascii_lower_str(url_strip_brackets(parsed.host)))
+}
+
+pub fn url_path_of(raw: str) -> str {
+    match (try std.url.parse(raw)).ok() {
+        .Some(parsed) => parsed.path
+        .None => ""
+    }
+}
+
+pub fn is_same_host(a: str, b: str) -> bool {
+    match (url_host_lower(a), url_host_lower(b)) {
+        (.Some(ha), .Some(hb)) => ha == hb
+        _ => false
+    }
+}
+
+priv fn url_match_status_path(path: str) -> Option<(str, str)> {
+    let len: u64 = path.len()
+    if len < 10 || path.byte(0) != '/' {
+        return .None
+    }
+    let handle_end: u64 = loop (i: u64 = 1) {
+        if i >= len || path.byte(i) == '/' {
+            break i
+        }
+        if !intake_is_ascii_word_byte(path.byte(i)) {
+            return .None
+        }
+        continue(i + 1)
+    }
+    let handle_len: u64 = handle_end - 1
+    if handle_len < 1 || handle_len > 60 {
+        return .None
+    }
+    if handle_end + 8 > len {
+        return .None
+    }
+    let status_marker: str = "/status/"
+    for i in 0..status_marker.len() {
+        if path.byte(handle_end + i) != status_marker.byte(i) {
+            return .None
+        }
+    }
+    let id_start: u64 = handle_end + 8
+    let id_end: u64 = loop (i: u64 = id_start) {
+        if i >= len || path.byte(i) == '/' {
+            break i
+        }
+        if !std.text.is_ascii_digit(path.byte(i)) {
+            return .None
+        }
+        continue(i + 1)
+    }
+    let id_len: u64 = id_end - id_start
+    if id_len < 1 || id_len > 24 {
+        return .None
+    }
+    if id_end != len && id_end + 1 != len {
+        return .None
+    }
+    let handle_view: view str = path[1..handle_end]
+    let id_view: view str = path[id_start..id_end]
+    .Some((handle_view.to_owned(), id_view.to_owned()))
+}
+
+pub fn extract_nitter_status(raw: str) -> Option<NitterStatus> {
+    if !is_signalled_feed_url(raw) {
+        return .None
+    }
+    let parsed: std.url.Url = (try std.url.parse(raw)).ok() ?? { return .None }
+    let .Some((handle, status_id)) = url_match_status_path(parsed.path) else { return .None }
+    let scheme: str = std.text.ascii_lower_str(parsed.scheme)
+    let host: str = std.text.ascii_lower_str(url_strip_brackets(parsed.host))
+    let authority: str = url_format_authority(scheme, parsed.host, parsed.port)
+    let canonical: str = "$scheme://$authority/$handle/status/$status_id"
+    .Some(NitterStatus {
+        scheme
+        host
+        handle
+        status_id
+        url: canonical
+    })
+}
+
+pub fn is_own_status_url(candidate: str, base: str) -> bool {
+    let .Some(c) = extract_nitter_status(candidate) else { return false }
+    let .Some(b) = extract_nitter_status(base) else { return false }
+    if c.status_id != b.status_id || c.host != b.host {
+        return false
+    }
+    b.scheme != "https" || c.scheme == "https"
+}
+
+pub fn is_same_host_nitter_status(item_url: str, feed_base_url: str) -> Option<NitterStatus> {
+    if !is_same_host(item_url, feed_base_url) {
+        return .None
+    }
+    extract_nitter_status(item_url)
+}

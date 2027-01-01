@@ -1,0 +1,812 @@
+namespace commands
+
+pub const DELETE_WINDOW_SECONDS: i64 = 86400
+pub const REPLY_TTL_SECONDS: i64 = 180
+pub const SESSION_TTL_SECONDS: i64 = 300
+pub const MAX_PURGE_ITEMS: u64 = 100
+
+@derive(std.Json, Eq, Show)
+pub struct Watch {
+    pub valid: bool
+    pub id: u64
+    pub action: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DurationValue {
+    pub valid: bool
+    pub value: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToggleArg {
+    pub valid: bool
+    pub has_value: bool
+    pub enabled: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NumericToggle {
+    pub valid: bool
+    pub mode: str
+    pub enabled: bool
+    pub value: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LimitArg {
+    pub valid: bool
+    pub has_value: bool
+    pub value: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThresholdArg {
+    pub valid: bool
+    pub has_value: bool
+    pub value: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModeArg {
+    pub valid: bool
+    pub has_value: bool
+    pub mode: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LengthArg {
+    pub valid: bool
+    pub has_value: bool
+    pub length: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FooterArg {
+    pub valid: bool
+    pub mode: str
+    pub field: str
+    pub enabled: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SummaryArg {
+    pub valid: bool
+    pub hours: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PageArg {
+    pub valid: bool
+    pub page: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FeedCommand {
+    pub valid: bool
+    pub action: str
+    pub id: u64
+    pub has_enabled: bool
+    pub enabled: bool
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RefreshArg {
+    pub valid: bool
+    pub mode: str
+    pub feed_id: u64
+    pub interval_seconds: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RetentionArg {
+    pub valid: bool
+    pub mode: str
+    pub field: str
+    pub days: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CleanupArg {
+    pub valid: bool
+    pub action: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StoryMuteArg {
+    pub valid: bool
+    pub action: str
+    pub enabled: bool
+    pub page: u64
+    pub id: u64
+    pub seconds: u64
+    pub duration_text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PurgeArg {
+    pub valid: bool
+    pub action: str
+    pub window_seconds: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ParsedCommand {
+    pub name: str
+    pub canonical_name: str
+    pub arg: str
+    pub keep_reply: bool
+    pub is_reaction: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PermissionInput {
+    pub command: str
+    pub sender: str
+    pub group_id: str
+    pub configured_group: str
+    pub maintenance: bool
+    pub group_enabled: bool
+    pub group_removed: bool
+    pub members_enabled: bool
+    pub is_reaction: bool
+    pub admin_dm_authorized: bool
+    pub is_dm: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PermissionDecision {
+    pub allowed: bool
+    pub reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeleteTargetCheck {
+    pub valid: bool
+    pub timestamp_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ConfirmCheck {
+    pub valid: bool
+    pub reason: str
+}
+
+priv fn is_unicode_ws(cp: u32) -> bool {
+    cp == 9u32 || cp == 10u32 || cp == 11u32 || cp == 12u32 || cp == 13u32
+        || (cp >= 0x1Cu32 && cp <= 0x20u32)
+        || cp == 0x85u32 || cp == 0xA0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32 || cp == 0x2029u32
+        || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+priv fn split_ws(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let len = raw.len()
+    let in_word = false
+    let start: u64 = 0
+    loop (at: u64 = 0) {
+        if at >= len {
+            if in_word {
+                out.push(raw[start..len].clone())
+            }
+            break
+        }
+        let d = std.text.decode_char(raw, at)
+        let cp: u32 = d.c
+        if is_unicode_ws(cp) {
+            if in_word {
+                out.push(raw[start..at].clone())
+                in_word = false
+            }
+        } else if !in_word {
+            start = at
+            in_word = true
+        }
+        continue(at + d.len)
+    }
+    out
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_ascii_digits(s: str, max_len: u64) -> Option<u64> {
+    if s.is_empty() || s.len() > max_len || !is_ascii_digits(s) {
+        return .None
+    }
+    let parsed = std.num.parse_u64(s) catch {
+        _ => return .None
+    }
+    .Some(parsed)
+}
+
+priv fn partition_space(s: str) -> (str, str) {
+    let len = s.len()
+    let cut = loop (at: u64 = 0) {
+        if at >= len || s.byte(at) == 32u8 {
+            break at
+        }
+        continue(at + 1)
+    }
+    if cut >= len {
+        (s.clone(), "")
+    } else {
+        (s[0..cut].clone(), s[cut + 1..len].clone())
+    }
+}
+
+priv fn invalid_watch() -> Watch {
+    Watch { valid: false, id: 0, action: "invalid" }
+}
+
+pub fn parse_watch(arg: str) -> Watch {
+    let lowered = std.text.ascii_lower_str(arg)
+    let parts = split_ws(lowered)
+    if parts.len() != 1 && parts.len() != 2 {
+        return invalid_watch()
+    }
+    let .Some(id) = parse_ascii_digits(parts[0], 12) else {
+        return invalid_watch()
+    }
+    if parts.len() == 1 {
+        return Watch { valid: true, id, action: "status" }
+    }
+    let verb = parts[1].clone()
+    if verb == "on" || verb == "off" {
+        Watch { valid: true, id, action: verb }
+    } else {
+        invalid_watch()
+    }
+}
+
+priv fn unit_multiplier(unit_kind: str, suffix: u8) -> Option<u64> {
+    match unit_kind {
+        "refresh" | "purge" => {
+            if suffix == 115u8 {
+                .Some(1u64)
+            } else if suffix == 109u8 {
+                .Some(60u64)
+            } else if suffix == 104u8 {
+                .Some(3600u64)
+            } else {
+                .None
+            }
+        }
+        "queueage" => {
+            if suffix == 109u8 {
+                .Some(1u64)
+            } else if suffix == 104u8 {
+                .Some(60u64)
+            } else {
+                .None
+            }
+        }
+        "retention" => {
+            if suffix == 100u8 { .Some(1u64) } else { .None }
+        }
+        "storymute" => {
+            if suffix == 109u8 {
+                .Some(60u64)
+            } else if suffix == 104u8 {
+                .Some(3600u64)
+            } else if suffix == 100u8 {
+                .Some(86400u64)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn parse_duration(raw: str, unit_kind: str, low: u64, high: u64) -> DurationValue {
+    let len = raw.len()
+    if len < 2 || len > 11 {
+        return DurationValue { valid: false, value: 0 }
+    }
+    let suffix = raw.byte(len - 1)
+    let .Some(mult) = unit_multiplier(unit_kind, suffix) else {
+        return DurationValue { valid: false, value: 0 }
+    }
+    let digits = raw[0..len - 1].clone()
+    let .Some(num) = parse_ascii_digits(digits, 10) else {
+        return DurationValue { valid: false, value: 0 }
+    }
+    if num > std.u64.MAX / mult {
+        return DurationValue { valid: false, value: 0 }
+    }
+    let total = num * mult
+    if total < low || total > high {
+        return DurationValue { valid: false, value: 0 }
+    }
+    DurationValue { valid: true, value: total }
+}
+
+pub fn parse_toggle(arg: str) -> ToggleArg {
+    match arg {
+        "" => ToggleArg { valid: true, has_value: false, enabled: false }
+        "on" => ToggleArg { valid: true, has_value: true, enabled: true }
+        "off" => ToggleArg { valid: true, has_value: true, enabled: false }
+        _ => ToggleArg { valid: false, has_value: false, enabled: false }
+    }
+}
+
+pub fn parse_numeric_toggle(arg: str, subcommand: str, low: u64, high: u64) -> NumericToggle {
+    if arg.is_empty() {
+        return NumericToggle { valid: true, mode: "show", enabled: false, value: 0 }
+    }
+    if arg == "on" || arg == "off" {
+        return NumericToggle { valid: true, mode: "toggle", enabled: arg == "on", value: 0 }
+    }
+    let (field, raw_val) = partition_space(arg)
+    if field != subcommand {
+        return NumericToggle { valid: false, mode: "invalid", enabled: false, value: 0 }
+    }
+    let .Some(num) = parse_ascii_digits(raw_val, 3) else {
+        return NumericToggle { valid: false, mode: "invalid", enabled: false, value: 0 }
+    }
+    if num < low || num > high {
+        return NumericToggle { valid: false, mode: "invalid", enabled: false, value: 0 }
+    }
+    NumericToggle { valid: true, mode: "set", enabled: false, value: num }
+}
+
+pub fn parse_limit(arg: str) -> LimitArg {
+    if arg.is_empty() {
+        return LimitArg { valid: true, has_value: false, value: 0 }
+    }
+    let .Some(num) = parse_ascii_digits(arg, 3) else {
+        return LimitArg { valid: false, has_value: false, value: 0 }
+    }
+    if num < 1 || num > 300 {
+        return LimitArg { valid: false, has_value: false, value: 0 }
+    }
+    LimitArg { valid: true, has_value: true, value: num }
+}
+
+pub fn parse_threshold(arg: str) -> ThresholdArg {
+    if arg.is_empty() {
+        return ThresholdArg { valid: true, has_value: false, value: 0 }
+    }
+    let .Some(num) = parse_ascii_digits(arg, 3) else {
+        return ThresholdArg { valid: false, has_value: false, value: 0 }
+    }
+    if num > 100 {
+        return ThresholdArg { valid: false, has_value: false, value: 0 }
+    }
+    ThresholdArg { valid: true, has_value: true, value: num }
+}
+
+pub fn parse_mode(arg: str) -> ModeArg {
+    match arg {
+        "" => ModeArg { valid: true, has_value: false, mode: "show" }
+        "preview" => ModeArg { valid: true, has_value: true, mode: "preview" }
+        "live" => ModeArg { valid: true, has_value: true, mode: "live" }
+        _ => ModeArg { valid: false, has_value: false, mode: "invalid" }
+    }
+}
+
+pub fn parse_length(arg: str) -> LengthArg {
+    match arg {
+        "" => LengthArg { valid: true, has_value: false, length: "" }
+        "short" | "normal" | "detailed" | "auto" => LengthArg { valid: true, has_value: true, length: arg.clone() }
+        _ => LengthArg { valid: false, has_value: false, length: "" }
+    }
+}
+
+priv fn is_footer_field(field: str) -> bool {
+    match field {
+        "model" | "usage" | "age" | "source" | "hourly" | "score" => true
+        _ => false
+    }
+}
+
+pub fn parse_footer(arg: str) -> FooterArg {
+    if arg.is_empty() {
+        return FooterArg { valid: true, mode: "show", field: "", enabled: false }
+    }
+    let (field, value) = partition_space(arg)
+    if !is_footer_field(field) || (value != "on" && value != "off") {
+        return FooterArg { valid: false, mode: "invalid", field: "", enabled: false }
+    }
+    FooterArg { valid: true, mode: "set", field, enabled: value == "on" }
+}
+
+pub fn parse_summary(arg: str) -> SummaryArg {
+    if arg.is_empty() {
+        return SummaryArg { valid: true, hours: 24 }
+    }
+    let .Some(hours) = parse_ascii_digits(arg, 3) else {
+        return SummaryArg { valid: false, hours: 0 }
+    }
+    if hours < 1 || hours > 168 {
+        return SummaryArg { valid: false, hours: 0 }
+    }
+    SummaryArg { valid: true, hours }
+}
+
+pub fn parse_page(arg: str, max_digits: u64) -> PageArg {
+    if arg.is_empty() {
+        return PageArg { valid: true, page: 1 }
+    }
+    let .Some(page) = parse_ascii_digits(arg, max_digits) else {
+        return PageArg { valid: false, page: 0 }
+    }
+    if page == 0 {
+        return PageArg { valid: false, page: 0 }
+    }
+    PageArg { valid: true, page }
+}
+
+priv fn invalid_feed_command() -> FeedCommand {
+    FeedCommand { valid: false, action: "invalid", id: 0, has_enabled: false, enabled: false, url: "" }
+}
+
+pub fn parse_feed_command(arg: str) -> FeedCommand {
+    let (action, value) = partition_space(arg)
+    if action == "instant" {
+        let parts = split_ws(value)
+        if parts.len() != 1 && parts.len() != 2 {
+            return invalid_feed_command()
+        }
+        let .Some(id) = parse_ascii_digits(parts[0], 12) else {
+            return invalid_feed_command()
+        }
+        if parts.len() == 1 {
+            return FeedCommand { valid: true, action: "instant", id, has_enabled: false, enabled: false, url: "" }
+        }
+        if parts[1] == "on" || parts[1] == "off" {
+            return FeedCommand { valid: true, action: "instant", id, has_enabled: true, enabled: parts[1] == "on", url: "" }
+        }
+        return invalid_feed_command()
+    }
+    if action == "add" && !value.is_empty() {
+        return FeedCommand { valid: true, action: "add", id: 0, has_enabled: false, enabled: false, url: value }
+    }
+    if action == "remove" {
+        let .Some(id) = parse_ascii_digits(value, 12) else {
+            return invalid_feed_command()
+        }
+        return FeedCommand { valid: true, action: "remove", id, has_enabled: false, enabled: false, url: "" }
+    }
+    if action == "confirm" && value.is_empty() {
+        return FeedCommand { valid: true, action: "confirm", id: 0, has_enabled: false, enabled: false, url: "" }
+    }
+    invalid_feed_command()
+}
+
+pub fn parse_refresh(arg: str) -> RefreshArg {
+    if arg.is_empty() {
+        return RefreshArg { valid: true, mode: "show", feed_id: 0, interval_seconds: 0 }
+    }
+    if arg == "now" {
+        return RefreshArg { valid: true, mode: "now", feed_id: 0, interval_seconds: 0 }
+    }
+    let parts = split_ws(arg)
+    if parts.len() == 1 {
+        let d = parse_duration(arg, "refresh", 60, 86400)
+        if !d.valid {
+            return RefreshArg { valid: false, mode: "invalid", feed_id: 0, interval_seconds: 0 }
+        }
+        return RefreshArg { valid: true, mode: "all", feed_id: 0, interval_seconds: d.value }
+    }
+    if parts.len() == 3 && parts[0] == "feed" {
+        let .Some(feed_id) = parse_ascii_digits(parts[1], 12) else {
+            return RefreshArg { valid: false, mode: "invalid", feed_id: 0, interval_seconds: 0 }
+        }
+        let d = parse_duration(parts[2], "refresh", 60, 86400)
+        if !d.valid {
+            return RefreshArg { valid: false, mode: "invalid", feed_id: 0, interval_seconds: 0 }
+        }
+        return RefreshArg { valid: true, mode: "feed", feed_id, interval_seconds: d.value }
+    }
+    RefreshArg { valid: false, mode: "invalid", feed_id: 0, interval_seconds: 0 }
+}
+
+pub fn parse_retention(arg: str) -> RetentionArg {
+    if arg.is_empty() {
+        return RetentionArg { valid: true, mode: "show", field: "", days: 0 }
+    }
+    let parts = split_ws(arg)
+    if parts.len() != 2 {
+        return RetentionArg { valid: false, mode: "invalid", field: "", days: 0 }
+    }
+    let field = parts[0].clone()
+    let high = if field == "articles" {
+        365u64
+    } else if field == "history" {
+        3650u64
+    } else {
+        return RetentionArg { valid: false, mode: "invalid", field: "", days: 0 }
+    }
+    let d = parse_duration(parts[1], "retention", 1, high)
+    if !d.valid {
+        return RetentionArg { valid: false, mode: "invalid", field: "", days: 0 }
+    }
+    RetentionArg { valid: true, mode: "set", field, days: d.value }
+}
+
+pub fn parse_cleanup(arg: str) -> CleanupArg {
+    match arg {
+        "preview" => CleanupArg { valid: true, action: "preview" }
+        "confirm" => CleanupArg { valid: true, action: "confirm" }
+        _ => CleanupArg { valid: false, action: "invalid" }
+    }
+}
+
+priv fn invalid_storymute() -> StoryMuteArg {
+    StoryMuteArg { valid: false, action: "invalid", enabled: false, page: 0, id: 0, seconds: 0, duration_text: "" }
+}
+
+pub fn parse_storymute(arg: str) -> StoryMuteArg {
+    if arg.is_empty() {
+        return StoryMuteArg { valid: true, action: "show", enabled: false, page: 0, id: 0, seconds: 0, duration_text: "" }
+    }
+    if arg == "on" || arg == "off" {
+        return StoryMuteArg { valid: true, action: "toggle", enabled: arg == "on", page: 0, id: 0, seconds: 0, duration_text: "" }
+    }
+    let (action, value) = partition_space(arg)
+    if action == "list" {
+        if value.is_empty() {
+            return StoryMuteArg { valid: true, action: "list", enabled: false, page: 1, id: 0, seconds: 0, duration_text: "" }
+        }
+        let .Some(page) = parse_ascii_digits(value, 2) else {
+            return invalid_storymute()
+        }
+        if page == 0 {
+            return invalid_storymute()
+        }
+        return StoryMuteArg { valid: true, action: "list", enabled: false, page, id: 0, seconds: 0, duration_text: "" }
+    }
+    let fields = split_ws(arg)
+    if fields.len() >= 2 {
+        let .Some(id) = parse_ascii_digits(fields[1], 16) else {
+            return invalid_storymute()
+        }
+        if fields[0] == "edit" && fields.len() == 3 {
+            let d = parse_duration(fields[2], "storymute", 60, 604800)
+            if !d.valid {
+                return invalid_storymute()
+            }
+            return StoryMuteArg { valid: true, action: "edit", enabled: false, page: 0, id, seconds: d.value, duration_text: fields[2].clone() }
+        }
+        if fields[0] == "remove" && fields.len() == 2 {
+            return StoryMuteArg { valid: true, action: "remove", enabled: false, page: 0, id, seconds: 0, duration_text: "" }
+        }
+    }
+    invalid_storymute()
+}
+
+pub fn parse_purge(arg: str) -> PurgeArg {
+    if arg == "status" {
+        return PurgeArg { valid: true, action: "status", window_seconds: 0 }
+    }
+    if arg == "confirm" {
+        return PurgeArg { valid: true, action: "confirm", window_seconds: 0 }
+    }
+    let d = parse_duration(arg, "purge", 1, 86400)
+    if d.valid {
+        PurgeArg { valid: true, action: "preview", window_seconds: d.value }
+    } else {
+        PurgeArg { valid: false, action: "invalid", window_seconds: 0 }
+    }
+}
+
+pub fn should_keep_reply(command: str) -> bool {
+    let (head, _) = partition_space(command)
+    let lower = std.text.ascii_lower_str(head.trim())
+    lower == "/summary" || lower == "/why"
+}
+
+pub fn parse_command(body: str) -> ParsedCommand {
+    let (raw_name, raw_arg) = partition_space(body)
+    let name = std.text.ascii_lower_str(raw_name.trim())
+    let arg = raw_arg.trim()
+    let canonical_name = if name == "/rapemode" { "/emergency" } else { name.clone() }
+    let is_reaction = body == "/_reaction"
+    let keep_reply = name == "/summary" || name == "/why"
+    ParsedCommand { name, canonical_name, arg, keep_reply, is_reaction }
+}
+
+pub fn is_admin_group_command(name: str) -> bool {
+    let clean = std.text.ascii_lower_str(name.trim())
+    match clean {
+        "status" | "queue" | "queueage" | "pause" | "resume" | "mode" | "focus"
+        | "exclude" | "feeds" | "feed" | "images" | "videos" | "limit" | "length"
+        | "footer" | "threshold" | "summary" | "storymute" | "feedback" | "model"
+        | "fallback" | "refresh" | "watch" | "errors" => true
+        _ => false
+    }
+}
+
+pub fn admin_requires_confirm(action: str) -> bool {
+    let lowered = std.text.ascii_lower_str(action)
+    let parts = split_ws(lowered)
+    let normalized = std.text.join(parts, " ")
+    normalized == "mode live" || normalized == "feed confirm"
+}
+
+pub fn is_post_visible(withdrawal_state: str) -> bool {
+    match withdrawal_state {
+        "queued" | "sending" | "accepted" | "unconfirmed" => false
+        _ => true
+    }
+}
+
+pub fn weighted_feedback(net: i64, weight: i64) -> i64 {
+    if net == 0 || weight == 0 {
+        return 0
+    }
+    let positive = (net > 0 && weight > 0) || (net < 0 && weight < 0)
+    let abs_net: u64 = if net == std.i64.MIN {
+        9223372036854775808u64
+    } else if net < 0 {
+        (0 - net).to_u64()
+    } else {
+        net.to_u64()
+    }
+    let abs_weight: u64 = if weight == std.i64.MIN {
+        9223372036854775808u64
+    } else if weight < 0 {
+        (0 - weight).to_u64()
+    } else {
+        weight.to_u64()
+    }
+    if abs_net > 10u64 / abs_weight {
+        return if positive { 10 } else { -10 }
+    }
+    let mag = (abs_net * abs_weight).to_i64()
+    let clamped = if mag > 10 { 10 } else { mag }
+    if positive { clamped } else { 0 - clamped }
+}
+
+pub fn validate_delete_timestamp(timestamp_ms: i64, now_s: i64) -> DeleteTargetCheck {
+    if timestamp_ms <= 0 || now_s < 0 || now_s > 9000000000000i64 {
+        return DeleteTargetCheck { valid: false, timestamp_ms: 0 }
+    }
+    let lower_s = if now_s > DELETE_WINDOW_SECONDS { now_s - DELETE_WINDOW_SECONDS } else { 0i64 }
+    let lower_ms = lower_s * 1000
+    let upper_ms = now_s * 1000
+    if timestamp_ms > lower_ms && timestamp_ms <= upper_ms {
+        DeleteTargetCheck { valid: true, timestamp_ms }
+    } else {
+        DeleteTargetCheck { valid: false, timestamp_ms: 0 }
+    }
+}
+
+pub fn validate_delete_target(raw: str, now_s: i64) -> DeleteTargetCheck {
+    if raw.is_empty() || raw.len() > 19 || !is_ascii_digits(raw) {
+        return DeleteTargetCheck { valid: false, timestamp_ms: 0 }
+    }
+    let parsed = std.num.parse_i64(raw) catch {
+        _ => return DeleteTargetCheck { valid: false, timestamp_ms: 0 }
+    }
+    validate_delete_timestamp(parsed, now_s)
+}
+
+pub fn check_purge_confirm(
+    preview_group: str
+    preview_selector: str
+    preview_account: str
+    preview_sender: str
+    preview_at_s: i64
+    current_group: str
+    current_selector: str
+    current_account: str
+    current_sender: str
+    now_s: i64
+) -> ConfirmCheck {
+    if preview_group.is_empty() || preview_group != current_group || preview_selector != current_selector {
+        return ConfirmCheck { valid: false, reason: "scope_mismatch" }
+    }
+    if preview_account.is_empty() || preview_account != current_account {
+        return ConfirmCheck { valid: false, reason: "account_mismatch" }
+    }
+    if preview_sender.is_empty() || preview_sender != current_sender {
+        return ConfirmCheck { valid: false, reason: "sender_mismatch" }
+    }
+    if now_s < preview_at_s || now_s - preview_at_s > SESSION_TTL_SECONDS {
+        return ConfirmCheck { valid: false, reason: "expired" }
+    }
+    ConfirmCheck { valid: true, reason: "ok" }
+}
+
+pub fn check_cleanup_confirm(
+    preview_at_s: i64
+    preview_articles_days: u64
+    preview_history_days: u64
+    articles_days: u64
+    history_days: u64
+    now_s: i64
+) -> ConfirmCheck {
+    if preview_articles_days != articles_days || preview_history_days != history_days {
+        return ConfirmCheck { valid: false, reason: "settings_changed" }
+    }
+    if now_s < preview_at_s || now_s - preview_at_s > SESSION_TTL_SECONDS {
+        return ConfirmCheck { valid: false, reason: "expired" }
+    }
+    ConfirmCheck { valid: true, reason: "ok" }
+}
+
+pub fn check_feed_confirm(
+    preview_group: str
+    preview_selector: str
+    preview_sender: str
+    preview_at_s: i64
+    preview_revision: u64
+    current_group: str
+    current_selector: str
+    current_sender: str
+    current_revision: u64
+    now_s: i64
+) -> ConfirmCheck {
+    if preview_group.is_empty() || preview_group != current_group || preview_selector != current_selector {
+        return ConfirmCheck { valid: false, reason: "scope_mismatch" }
+    }
+    if preview_sender.is_empty() || preview_sender != current_sender {
+        return ConfirmCheck { valid: false, reason: "sender_mismatch" }
+    }
+    if preview_revision != current_revision {
+        return ConfirmCheck { valid: false, reason: "revision_changed" }
+    }
+    if now_s < preview_at_s || now_s - preview_at_s > SESSION_TTL_SECONDS {
+        return ConfirmCheck { valid: false, reason: "expired" }
+    }
+    ConfirmCheck { valid: true, reason: "ok" }
+}
+
+pub fn check_command_permission(input: PermissionInput) -> PermissionDecision {
+    if input.maintenance {
+        return PermissionDecision { allowed: false, reason: "maintenance" }
+    }
+    if input.is_dm {
+        if !input.admin_dm_authorized {
+            return PermissionDecision { allowed: false, reason: "unauthorized_admin" }
+        }
+        return PermissionDecision { allowed: true, reason: "ok" }
+    }
+    if !input.group_enabled || input.group_removed {
+        return PermissionDecision { allowed: false, reason: "group_disabled" }
+    }
+    let parsed = parse_command(input.command)
+    let is_web = input.sender == "web"
+    if !is_web && input.group_id.is_empty() {
+        return PermissionDecision { allowed: false, reason: "group_only" }
+    }
+    if !input.group_id.is_empty() && input.group_id != input.configured_group {
+        return PermissionDecision { allowed: false, reason: "group_mismatch" }
+    }
+    if input.is_reaction || parsed.is_reaction {
+        if input.configured_group.is_empty() || input.group_id != input.configured_group {
+            return PermissionDecision { allowed: false, reason: "group_only" }
+        }
+        return PermissionDecision { allowed: true, reason: "ok" }
+    }
+    let privileged = is_web || input.sender.starts_with("admin:")
+    if !input.members_enabled && !privileged {
+        return PermissionDecision { allowed: false, reason: "members_disabled" }
+    }
+    if parsed.name == "/purge" || parsed.name == "/expand" {
+        if is_web || input.configured_group.is_empty() || input.group_id != input.configured_group {
+            return PermissionDecision { allowed: false, reason: "group_only" }
+        }
+    }
+    if parsed.name == "/why" {
+        if input.configured_group.is_empty() || input.group_id != input.configured_group {
+            return PermissionDecision { allowed: false, reason: "group_only" }
+        }
+    }
+    PermissionDecision { allowed: true, reason: "ok" }
+}

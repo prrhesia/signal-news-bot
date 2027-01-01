@@ -5,7 +5,9 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from . import native
 from .ai import PoolUnavailable, publisher_boilerplate
+from .crimson import batch_scores
 from .controls import operational_command, video_report
 from .editorial import (
     RECEIVED, RELATED_POSTS, best_stories, editor_stories, in_group, latest_posts, local_duplicate, matches_story,
@@ -164,16 +166,17 @@ class Engine:
                     .line("Instant feed posts always include a safe source link.")
                     .line("Calls left reflect the bot’s daily cap. Changes apply to future posts.", "ITALIC").build())
         if name == "/threshold":
-            if arg and (not arg.isascii() or not arg.isdigit() or len(arg) > 3 or not 0 <= int(arg) <= 100):
+            level = native.threshold(arg)
+            if arg and level is None:
                 return notice("⚠️ Use /threshold 0..100")
             if arg:
-                self.config.update(threshold=int(arg))
+                self.config.update(threshold=level)
             return notice(f"🎯 Threshold: {c['threshold']}/100",
                           "Minimum relevance to post. Higher means more selective; exclusions still win. Example: /threshold 85.")
         if name == "/mode":
             if not arg:
                 return notice("🚦 Mode: " + c["mode"], "/mode preview reviews selections without sending; /mode live posts new eligible stories.")
-            if arg not in {"preview", "live"}:
+            if native.setting("M", arg, {"preview", "live"}) is None:
                 return notice("⚠️ Use /mode preview|live", "Preview decisions stay in the dashboard.")
             self.config.update(mode=arg)
             return notice("🧪 Preview mode" if arg == "preview" else "✅ Live mode", "Existing previews are not automatically published.")
@@ -223,9 +226,8 @@ class Engine:
                 return
             if self.ready_count() >= available:
                 return
-        items = self.store.rows("""SELECT i.*,f.title AS feed_title FROM items i JOIN feeds f ON f.id=i.feed_id
-            WHERE i.status='queued' AND f.removed=0 AND f.enabled=1 ORDER BY i.published DESC,i.discovered DESC,i.id DESC LIMIT ?""",
-                                (min(c["batch_size"], getattr(self.pool, "batch_limit", None) or c["batch_size"]),))
+        limit = min(c["batch_size"], getattr(self.pool, "batch_limit", None) or c["batch_size"])
+        items = self.store.review_batch(limit, now, min(120, c["queue_minutes"] * 30))
         if not items:
             self.pool_error = ""
             return
@@ -235,14 +237,27 @@ class Engine:
         newest = latest_posts(stories)
         newest_ids = {r["id"] for r, _, _ in newest}
         older = [story for story in stories if story[0]["id"] not in newest_ids]
+        offloaded = len(older) >= 128
+        scores = await asyncio.to_thread(batch_scores, items, older) if offloaded else {}
+        if offloaded:
+            self.store.expire_queue(self.config.data, time.time())
+        if self.config.rules_key() != rules or self.config.data["paused"] or self.maintenance or self.config.data["mode"] != mode or getattr(self, "global_pause", lambda: False)():
+            return
         frequencies = None
         eligible = []
         for item in items:
+            if offloaded and not self.store.one("SELECT 1 FROM items i JOIN feeds f ON i.feed_id=f.id WHERE i.id=? AND i.status='queued' AND f.enabled=1 AND f.removed=0", (item["id"],)):
+                continue
             if mute := muted_story(self, item, ""):
                 self.store.update_item(item["id"], expected_status="queued", status="skipped",
                                        reason=f"🔕 Story muted · #{mute['id']}", decision="")
                 continue
-            ranked = story_ranks(item, older)
+            if item["id"] in scores:
+                ranked = [(score, row["id"], row, title, summary)
+                          for score, (row, title, summary) in zip(scores[item["id"]], older)
+                          if score and row["id"] != item["id"]]
+            else:
+                ranked = story_ranks(item, older)
             close = best_stories(ranked, limit=10)
             if match := local_duplicate(item, "", close + newest, before_ai=True):
                 self.store.update_item(item["id"], expected_status="queued", status="skipped",
@@ -252,6 +267,8 @@ class Engine:
                 frequencies = story_frequencies(older)
             item["related_posts"] = [story_sample(r) for r, _, _ in editor_stories(item, ranked, frequencies, len(older))]
             eligible.append(item)
+        if len(items) == limit and self.store.one("SELECT 1 FROM items i JOIN feeds f ON i.feed_id=f.id WHERE i.status='queued' AND f.removed=0 AND f.enabled=1 LIMIT 1 OFFSET ?", (len(eligible),)):
+            self.review_ready.set()
         items = eligible
         if not items:
             return
@@ -266,6 +283,7 @@ class Engine:
             self.pool_error = message
             return
         self.pool_error = ""
+        c = self.config.data
         if self.config.rules_key() != rules or c["paused"] or self.maintenance or c["mode"] != mode or getattr(self,"global_pause",lambda:False)():
             return
         provenance = self.pool.last_success
@@ -280,11 +298,13 @@ class Engine:
         self.store.expire_queue(c, time.time())
         if len(items) >= (getattr(self.pool,"batch_limit",None) or c["batch_size"]):
             self.review_ready.set()
-        for d in decisions:
+        shifts = [preference_delta(original[d["id"]], preferences, c["feedback_weight"]) for d in decisions]
+        flags = [dict(importance=d["importance"], shift=shift, post=d["post"], on_focus=d.get("on_focus") is True,
+                      excluded=bool(d.get("excluded")), duplicate=bool(d.get("duplicate")))
+                 for d, shift in zip(decisions, shifts)]
+        verdicts = native.decisions(flags, c["threshold"])
+        for d, shift, post in zip(decisions, shifts, verdicts):
             item = original[d["id"]]
-            shift = preference_delta(item, preferences, c["feedback_weight"])
-            post = (d["post"] and d.get("on_focus") is True and not d.get("excluded") and not d.get("duplicate")
-                    and max(0, min(100, d["importance"] + shift)) >= c["threshold"])
             summary = ((d["emoji"] or "📰") + " — " + d["text"]) if post else ""
             reason = d["reason"]
             if mute := muted_story(self, item, summary):
@@ -338,8 +358,11 @@ class Engine:
         return self.hour_window()[0]
 
     def ready_count(self):
-        return self.store.one("""SELECT COUNT(*) AS n FROM items i JOIN feeds f ON f.id=i.feed_id
-            WHERE i.status='outbox' AND i.route!='emergency' AND f.enabled=1 AND f.removed=0""")["n"]
+        scope, params = sql_scope(self.config.data)
+        return self.store.one(f"""SELECT COUNT(*) AS n FROM items i JOIN feeds f ON f.id=i.feed_id
+            WHERE i.status='outbox' AND f.enabled=1 AND f.removed=0
+            AND ((i.route='' AND i.rules=?) OR (i.route='instant' AND f.instant=1 AND {scope}))""",
+            (self.config.rules_key(), *params))["n"]
 
     def live(self):
         c = self.config.data
@@ -547,7 +570,7 @@ class Engine:
             else:
                 await self.wait_for_work(self.review_ready, 5)
                 # Combine feeds arriving together into one model request.
-                await asyncio.sleep(.2)
+                await asyncio.sleep(.035)
                 self.review_ready.clear()
 
     async def _delivery_loop(self):

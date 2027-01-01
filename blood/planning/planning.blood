@@ -1,0 +1,661 @@
+namespace planning
+
+pub const DEFAULT_AGING_US: i64 = 120_000_000
+pub const WATCH_INTERVAL_US: i64 = 60_000_000
+pub const WATCH_LEAD_US: i64 = 15_000_000
+pub const MAX_BACKOFF_US: i64 = 3_600_000_000
+pub const HOUR_WINDOW_US: i64 = 3_600_000_000
+pub const FUTURE_SKEW_US: i64 = 900_000_000
+
+@derive(Eq, Show, std.Json)
+pub struct Row {
+    pub id: u64
+    pub published: i64
+    pub discovered: i64
+    pub waiting_since: i64
+    pub watched: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Batch {
+    pub now: i64
+    pub aging: i64
+    pub limit: u64
+    pub rows: Vec<Row>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExpiryPolicy {
+    pub max_age_us: i64
+    pub queue_limit_us: i64
+    pub future_skew_us: i64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExpiryReason {
+    None
+    ArticleTooOld
+    QueueLimitReached
+    FutureTimestamp
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedSchedule {
+    pub id: u64
+    pub interval_us: i64
+    pub next_poll: i64
+    pub failures: u64
+    pub has_error: bool
+    pub enabled: bool
+    pub removed: bool
+    pub priority: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SlotRecord {
+    pub at: i64
+    pub pending: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WindowState {
+    pub used: u64
+    pub wait_us: Option<i64>
+    pub can_post: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GroupWeight {
+    pub gid: str
+    pub weight: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GroupAllocation {
+    pub gid: str
+    pub calls: u64
+    pub extras: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShareEntry {
+    pub gid: str
+    pub share: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BudgetRequest {
+    pub gid: str
+    pub provider_cap: u64
+    pub alias_remaining: u64
+    pub provider_cooled_down: bool
+    pub globally_paused: bool
+    pub group_paused: bool
+    pub maintenance: bool
+    pub borrowing: bool
+    pub extra: bool
+    pub utc_day_ordinal: i64
+    pub utc_hour: u64
+    pub weights: Vec<GroupWeight>
+    pub allocations: Vec<GroupAllocation>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BudgetDecision {
+    pub allowed: bool
+    pub group_share: u64
+    pub group_used: u64
+    pub total_used: u64
+    pub protected_reserve: u64
+    pub extra_cap: u64
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Waiter {
+    pub gid: str
+    pub calls: u64
+    pub weight: u64
+    pub has_ready_candidate: bool
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b {
+        return std.i64.MAX
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        return std.i64.MIN
+    }
+    a + b
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0 && a > std.i64.MAX + b {
+        return std.i64.MAX
+    }
+    if b > 0 && a < std.i64.MIN + b {
+        return std.i64.MIN
+    }
+    a - b
+}
+
+priv fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    if a <= 0 || b <= 0 {
+        return 0
+    }
+    if a > std.i64.MAX / b {
+        return std.i64.MAX
+    }
+    a * b
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        return std.u64.MAX
+    }
+    a * b
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn row_tier(row: Row, threshold: i64) -> u8 {
+    if row.waiting_since <= threshold {
+        2
+    } else if row.watched {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn compare_rows(a: Row, b: Row, threshold: i64) -> Ordering {
+    let ta: u8 = row_tier(a, threshold)
+    let tb: u8 = row_tier(b, threshold)
+    if ta != tb {
+        return if ta > tb { .Less } else { .Greater }
+    }
+    if ta == 2 && a.waiting_since != b.waiting_since {
+        return cmp_i64(a.waiting_since, b.waiting_since)
+    }
+    if a.published != b.published {
+        return cmp_i64(b.published, a.published)
+    }
+    if a.discovered != b.discovered {
+        return cmp_i64(b.discovered, a.discovered)
+    }
+    cmp_u64(b.id, a.id)
+}
+
+pub fn select(batch: Batch) -> Vec<u64> {
+    if batch.limit == 0 || batch.rows.is_empty() {
+        return []
+    }
+    let aging: i64 = if batch.aging < 0 { 0 } else { batch.aging }
+    let threshold: i64 = sat_sub_i64(batch.now, aging)
+    let ordered: Vec<Row> = batch.rows.clone()
+    ordered.sort_by { a, b => compare_rows(a, b, threshold) }
+    let take: u64 = if ordered.len() < batch.limit { ordered.len() } else { batch.limit }
+    let out: Vec<u64> = Vec.with_capacity<u64>(take)
+    for i in 0..take {
+        out.push(ordered[i].id)
+    }
+    out
+}
+
+pub fn aging_micros(queue_minutes: i64) -> i64 {
+    if queue_minutes <= 0 {
+        return 0
+    }
+    let half_limit: i64 = sat_mul_i64(queue_minutes, 30_000_000)
+    if half_limit < DEFAULT_AGING_US { half_limit } else { DEFAULT_AGING_US }
+}
+
+pub fn expiry_reason(row: Row, now: i64, policy: ExpiryPolicy) -> ExpiryReason {
+    let max_age: i64 = if policy.max_age_us < 0 { 0 } else { policy.max_age_us }
+    let queue_limit: i64 = if policy.queue_limit_us < 0 { 0 } else { policy.queue_limit_us }
+    if row.published < sat_sub_i64(now, max_age) {
+        return .ArticleTooOld
+    }
+    if row.waiting_since <= sat_sub_i64(now, queue_limit) {
+        return .QueueLimitReached
+    }
+    .None
+}
+
+pub fn ingest_expiry(published: i64, now: i64, policy: ExpiryPolicy) -> ExpiryReason {
+    let max_age: i64 = if policy.max_age_us < 0 { 0 } else { policy.max_age_us }
+    let skew: i64 = if policy.future_skew_us < 0 { 0 } else { policy.future_skew_us }
+    if published < sat_sub_i64(now, max_age) {
+        return .ArticleTooOld
+    }
+    if published > sat_add_i64(now, skew) {
+        return .FutureTimestamp
+    }
+    .None
+}
+
+pub fn is_expired(row: Row, now: i64, policy: ExpiryPolicy) -> bool {
+    !(expiry_reason(row, now, policy) is .None)
+}
+
+pub fn watch_poll_interval_us(interval_us: i64, priority: bool) -> i64 {
+    if priority { WATCH_INTERVAL_US } else { if interval_us < 0 { 0 } else { interval_us } }
+}
+
+pub fn backoff_delay_us(interval_us: i64, failures_after: u64) -> i64 {
+    let base: i64 = if interval_us < 0 { 0 } else { interval_us }
+    let shift: u64 = if failures_after > 4 { 4 } else { failures_after }
+    let mult: i64 = (1u64 << shift).to_i64()
+    let scaled: i64 = sat_mul_i64(base, mult)
+    let capped: i64 = if scaled < MAX_BACKOFF_US { scaled } else { MAX_BACKOFF_US }
+    if capped > base { capped } else { base }
+}
+
+pub fn next_poll_after_success(now: i64, interval_us: i64, priority: bool) -> i64 {
+    sat_add_i64(now, watch_poll_interval_us(interval_us, priority))
+}
+
+pub fn next_poll_after_failure(now: i64, interval_us: i64, current_failures: u64) -> (i64, u64) {
+    let next_failures: u64 = sat_add_u64(current_failures, 1)
+    let delay: i64 = backoff_delay_us(interval_us, next_failures)
+    (sat_add_i64(now, delay), next_failures)
+}
+
+pub fn next_poll_after_watch_toggle(
+    current_next_poll: i64
+    now: i64
+    interval_us: i64
+    new_priority: bool
+    failures: u64
+    has_error: bool
+) -> i64 {
+    if has_error || failures > 0 {
+        return current_next_poll
+    }
+    let candidate: i64 = sat_add_i64(now, watch_poll_interval_us(interval_us, new_priority))
+    if candidate < current_next_poll { candidate } else { current_next_poll }
+}
+
+priv fn effective_due_key(feed: FeedSchedule, watch_lead_us: i64) -> i64 {
+    let lead: i64 = if watch_lead_us < 0 { 0 } else { watch_lead_us }
+    if feed.priority { sat_sub_i64(feed.next_poll, lead) } else { feed.next_poll }
+}
+
+priv fn compare_feeds(a: FeedSchedule, b: FeedSchedule, watch_lead_us: i64) -> Ordering {
+    let ka: i64 = effective_due_key(a, watch_lead_us)
+    let kb: i64 = effective_due_key(b, watch_lead_us)
+    if ka != kb {
+        return cmp_i64(ka, kb)
+    }
+    cmp_u64(a.id, b.id)
+}
+
+priv fn contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn select_due_feeds(
+    feeds: Vec<FeedSchedule>
+    busy_ids: Vec<u64>
+    now: i64
+    max_active: u64
+    watch_lead_us: i64
+) -> Vec<u64> {
+    if busy_ids.len() >= max_active || max_active == 0 {
+        return []
+    }
+    let capacity: u64 = max_active - busy_ids.len()
+    let due: Vec<FeedSchedule> = []
+    for i in 0..feeds.len() {
+        let f: view FeedSchedule = feeds[i]
+        if f.enabled && !f.removed && f.next_poll <= now {
+            due.push(feeds[i].clone())
+        }
+    }
+    due.sort_by { a, b => compare_feeds(a, b, watch_lead_us) }
+    let out: Vec<u64> = []
+    for i in 0..due.len() {
+        if out.len() >= capacity {
+            break
+        }
+        let fid: u64 = due[i].id
+        if !contains_u64(busy_ids, fid) && !contains_u64(out, fid) {
+            out.push(fid)
+        }
+    }
+    out
+}
+
+priv fn compare_slots(a: SlotRecord, b: SlotRecord) -> Ordering {
+    if a.pending != b.pending {
+        return if a.pending { .Greater } else { .Less }
+    }
+    cmp_i64(a.at, b.at)
+}
+
+pub fn post_window(slots: Vec<SlotRecord>, max_posts_per_hour: u64, now: i64, window_us: i64) -> WindowState {
+    let win: i64 = if window_us < 0 { 0 } else { window_us }
+    let cutoff: i64 = sat_sub_i64(now, win)
+    let active: Vec<SlotRecord> = []
+    for i in 0..slots.len() {
+        let s: view SlotRecord = slots[i]
+        if s.pending || (s.at > cutoff && s.at <= now) {
+            active.push(slots[i].clone())
+        }
+    }
+    active.sort_by { a, b => compare_slots(a, b) }
+    let used: u64 = active.len()
+    if used < max_posts_per_hour {
+        return WindowState { used, wait_us: .Some(0), can_post: true }
+    }
+    let idx: u64 = used - max_posts_per_hour
+    let blocking: view SlotRecord = active[idx]
+    if blocking.pending {
+        return WindowState { used, wait_us: .None, can_post: false }
+    }
+    let expire_at: i64 = sat_add_i64(blocking.at, win)
+    let wait: i64 = sat_sub_i64(expire_at, now)
+    WindowState { used, wait_us: .Some(if wait < 0 { 0 } else { wait }), can_post: false }
+}
+
+pub fn should_analyze(mode_live: bool, max_posts_per_hour: u64, used_last_hour: u64, ready_outbox: u64) -> bool {
+    if !mode_live {
+        return true
+    }
+    if used_last_hour >= max_posts_per_hour {
+        return false
+    }
+    let available: u64 = max_posts_per_hour - used_last_hour
+    ready_outbox < available
+}
+
+priv struct RotatedGroup {
+    gid: str
+    weight: u64
+    rem: u64
+    pos: u64
+}
+
+priv fn add_mod_u64(a: u64, b: u64, m: u64) -> u64 {
+    if a >= m - b { a - (m - b) } else { a + b }
+}
+
+priv fn mul_div_mod_u64(a: u64, b: u64, total: u64) -> (u64, u64) {
+    if a == 0 || b == 0 {
+        return (0, 0)
+    }
+    if a <= std.u64.MAX / b {
+        let prod: u64 = a * b
+        return (prod / total, prod % total)
+    }
+    let qa: u64 = a / total
+    let ra: u64 = a % total
+    let qb: u64 = b / total
+    let rb: u64 = b % total
+    let (mid_q, mid_r) = loop (bit: u64 = rb, cur_q: u64 = 0, cur_r: u64 = ra, acc_q: u64 = 0, acc_r: u64 = 0) {
+        if bit == 0 {
+            break (acc_q, acc_r)
+        }
+        let nq: u64 = if (bit & 1) == 1 {
+            let sq: u64 = sat_add_u64(acc_q, cur_q)
+            if acc_r >= total - cur_r { sat_add_u64(sq, 1) } else { sq }
+        } else {
+            acc_q
+        }
+        let nr: u64 = if (bit & 1) == 1 { add_mod_u64(acc_r, cur_r, total) } else { acc_r }
+        let dq: u64 = if cur_r >= total - cur_r {
+            sat_add_u64(sat_mul_u64(cur_q, 2), 1)
+        } else {
+            sat_mul_u64(cur_q, 2)
+        }
+        let dr: u64 = add_mod_u64(cur_r, cur_r, total)
+        continue(bit >> 1, dq, dr, nq, nr)
+    }
+    let p1: u64 = sat_mul_u64(sat_mul_u64(qa, qb), total)
+    let p2: u64 = sat_mul_u64(qa, rb)
+    let p3: u64 = sat_mul_u64(qb, ra)
+    let q: u64 = sat_add_u64(sat_add_u64(sat_add_u64(p1, p2), p3), mid_q)
+    (q, mid_r)
+}
+
+priv fn rem_mod_i64(value: i64, modulus: u64) -> u64 {
+    if modulus == 0 {
+        return 0
+    }
+    if modulus > std.i64.MAX.to_u64() {
+        return if value >= 0 { value.to_u64() } else { 0 }
+    }
+    let m: i64 = modulus.to_i64()
+    let r: i64 = value % m
+    if r < 0 { (r + m).to_u64() } else { r.to_u64() }
+}
+
+priv fn compare_rotated(a: RotatedGroup, b: RotatedGroup) -> Ordering {
+    if a.rem != b.rem {
+        return cmp_u64(b.rem, a.rem)
+    }
+    cmp_u64(a.pos, b.pos)
+}
+
+priv fn has_duplicate_gids(weights: Vec<GroupWeight>) -> bool {
+    let n: u64 = weights.len()
+    for i in 0..n {
+        let start: u64 = i + 1
+        for j in start..n {
+            if weights[i].gid == weights[j].gid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn compute_shares(weights: Vec<GroupWeight>, cap: u64, utc_day_ordinal: i64) -> Vec<ShareEntry> {
+    let n: u64 = weights.len()
+    if n == 0 || has_duplicate_gids(weights) {
+        return []
+    }
+    let total: u64 = 0
+    for i in 0..n {
+        total = sat_add_u64(total, weights[i].weight)
+    }
+    if total == 0 {
+        return []
+    }
+    let shares: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rems: Vec<u64> = Vec.with_capacity<u64>(n)
+    let used_sum: u64 = 0
+    for i in 0..n {
+        let (s, rem) = mul_div_mod_u64(cap, weights[i].weight, total)
+        shares.push(s)
+        rems.push(rem)
+        used_sum = sat_add_u64(used_sum, s)
+    }
+    let offset: u64 = rem_mod_i64(utc_day_ordinal, n)
+    let rotated: Vec<RotatedGroup> = Vec.with_capacity<RotatedGroup>(n)
+    for pos in 0..n {
+        let idx: u64 = (offset + pos) % n
+        rotated.push(RotatedGroup {
+            gid: weights[idx].gid.clone()
+            weight: weights[idx].weight
+            rem: rems[idx]
+            pos
+        })
+    }
+    rotated.sort_by { a, b => compare_rotated(a, b) }
+    let leftover: u64 = if cap > used_sum { cap - used_sum } else { 0 }
+    let bonus_count: u64 = if leftover < n { leftover } else { n }
+    for bi in 0..bonus_count {
+        let target_gid: str = rotated[bi].gid.clone()
+        for wi in 0..n {
+            if weights[wi].gid == target_gid {
+                shares[wi] = sat_add_u64(shares[wi], 1)
+                break
+            }
+        }
+    }
+    let out: Vec<ShareEntry> = Vec.with_capacity<ShareEntry>(n)
+    for i in 0..n {
+        out.push(ShareEntry { gid: weights[i].gid.clone(), share: shares[i] })
+    }
+    out
+}
+
+priv fn alloc_calls(allocs: Vec<GroupAllocation>, gid: str) -> u64 {
+    let total: u64 = 0
+    for i in 0..allocs.len() {
+        if allocs[i].gid == gid {
+            total = sat_add_u64(total, allocs[i].calls)
+        }
+    }
+    total
+}
+
+priv fn alloc_extras(allocs: Vec<GroupAllocation>, gid: str) -> u64 {
+    let total: u64 = 0
+    for i in 0..allocs.len() {
+        if allocs[i].gid == gid {
+            total = sat_add_u64(total, allocs[i].extras)
+        }
+    }
+    total
+}
+
+pub fn evaluate_budget(req: BudgetRequest) -> BudgetDecision {
+    if req.globally_paused || req.group_paused {
+        return BudgetDecision { allowed: false, group_share: 0, group_used: 0, total_used: 0, protected_reserve: 0, extra_cap: 0, reason: "paused" }
+    }
+    if req.maintenance {
+        return BudgetDecision { allowed: false, group_share: 0, group_used: 0, total_used: 0, protected_reserve: 0, extra_cap: 0, reason: "maintenance" }
+    }
+    if req.provider_cooled_down {
+        return BudgetDecision { allowed: false, group_share: 0, group_used: 0, total_used: 0, protected_reserve: 0, extra_cap: 0, reason: "cooldown" }
+    }
+    if req.alias_remaining == 0 {
+        return BudgetDecision { allowed: false, group_share: 0, group_used: 0, total_used: 0, protected_reserve: 0, extra_cap: 0, reason: "alias_cap" }
+    }
+    if has_duplicate_gids(req.weights) {
+        return BudgetDecision { allowed: false, group_share: 0, group_used: 0, total_used: 0, protected_reserve: 0, extra_cap: 0, reason: "duplicate_group" }
+    }
+    let shares: Vec<ShareEntry> = compute_shares(req.weights, req.provider_cap, req.utc_day_ordinal)
+    let group_share_opt: Option<u64> = for i in 0..shares.len() {
+        if shares[i].gid == req.gid {
+            break .Some(shares[i].share)
+        }
+    } else {
+        .None
+    }
+    let .Some(group_share) = group_share_opt else {
+        return BudgetDecision { allowed: false, group_share: 0, group_used: 0, total_used: 0, protected_reserve: 0, extra_cap: 0, reason: "group_inactive" }
+    }
+    let total_used: u64 = 0
+    for i in 0..req.allocations.len() {
+        total_used = sat_add_u64(total_used, req.allocations[i].calls)
+    }
+    let group_used: u64 = alloc_calls(req.allocations, req.gid)
+    let group_extras: u64 = alloc_extras(req.allocations, req.gid)
+    let extra_cap: u64 = if group_share / 5 > 1 { group_share / 5 } else { 1 }
+    if total_used >= req.provider_cap {
+        return BudgetDecision { allowed: false, group_share, group_used, total_used, protected_reserve: 0, extra_cap, reason: "provider_cap" }
+    }
+    if req.extra && group_extras >= extra_cap {
+        return BudgetDecision { allowed: false, group_share, group_used, total_used, protected_reserve: 0, extra_cap, reason: "extra_cap" }
+    }
+    if group_used < group_share {
+        return BudgetDecision { allowed: true, group_share, group_used, total_used, protected_reserve: 0, extra_cap, reason: "within_share" }
+    }
+    if !req.borrowing {
+        return BudgetDecision { allowed: false, group_share, group_used, total_used, protected_reserve: 0, extra_cap, reason: "borrowing_off" }
+    }
+    let hour: u64 = if req.utc_hour > 23 { 23 } else { req.utc_hour }
+    let reserve: u64 = 0
+    for i in 0..shares.len() {
+        let g: str = shares[i].gid.clone()
+        if g == req.gid {
+            continue
+        }
+        let s: u64 = shares[i].share
+        let u: u64 = alloc_calls(req.allocations, g)
+        let borrowable: u64 = sat_mul_u64(s, hour) / 48
+        let used_plus_borrow: u64 = sat_add_u64(u, borrowable)
+        if s > used_plus_borrow {
+            reserve = sat_add_u64(reserve, s - used_plus_borrow)
+        }
+    }
+    let remaining_provider: u64 = req.provider_cap - total_used
+    if remaining_provider > reserve {
+        BudgetDecision { allowed: true, group_share, group_used, total_used, protected_reserve: reserve, extra_cap, reason: "borrowed" }
+    } else {
+        BudgetDecision { allowed: false, group_share, group_used, total_used, protected_reserve: reserve, extra_cap, reason: "reserve_protected" }
+    }
+}
+
+priv fn compare_waiters(a: Waiter, b: Waiter) -> Ordering {
+    let wa: u64 = if a.weight == 0 { 1 } else { a.weight }
+    let wb: u64 = if b.weight == 0 { 1 } else { b.weight }
+    let lhs_small: bool = a.calls <= std.u64.MAX / wb
+    let rhs_small: bool = b.calls <= std.u64.MAX / wa
+    if lhs_small && rhs_small {
+        let lhs: u64 = a.calls * wb
+        let rhs: u64 = b.calls * wa
+        if lhs != rhs {
+            return cmp_u64(lhs, rhs)
+        }
+    } else {
+        let qa: u64 = a.calls / wa
+        let qb: u64 = b.calls / wb
+        if qa != qb {
+            return cmp_u64(qa, qb)
+        }
+        let ra: u64 = a.calls % wa
+        let rb: u64 = b.calls % wb
+        let r_lhs: u64 = sat_mul_u64(ra, wb)
+        let r_rhs: u64 = sat_mul_u64(rb, wa)
+        if r_lhs != r_rhs {
+            return cmp_u64(r_lhs, r_rhs)
+        }
+    }
+    if wa != wb {
+        return cmp_u64(wb, wa)
+    }
+    std.text.cmp(a.gid, b.gid)
+}
+
+pub fn pick_next_waiter(waiters: Vec<Waiter>) -> Option<str> {
+    let best_idx: Option<u64> = .None
+    for i in 0..waiters.len() {
+        if !waiters[i].has_ready_candidate {
+            continue
+        }
+        match best_idx {
+            .None => best_idx = .Some(i)
+            .Some(cur) => {
+                if compare_waiters(waiters[i], waiters[cur]) is .Less {
+                    best_idx = .Some(i)
+                }
+            }
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some(waiters[idx].gid.clone())
+        .None => .None
+    }
+}

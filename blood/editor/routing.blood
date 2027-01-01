@@ -1,0 +1,151 @@
+namespace editor
+
+@derive(std.Json)
+pub struct Model {
+    pub name: str
+    pub provider: str
+    pub model: str
+    pub enabled: bool
+    pub has_key: bool
+    pub account: str
+    pub daily_requests: i64
+}
+
+@derive(std.Json)
+pub struct Route {
+    pub model: Model
+    pub used: i64
+    pub until: f64
+    pub blocked_route: str
+    pub provider_until: f64
+    pub available: bool
+}
+
+@derive(std.Json)
+pub struct Routing {
+    pub routes: Vec<Route>
+    pub preferred: str
+    pub fallback: bool
+    pub live: bool
+    pub expansion: bool
+    pub now: f64
+}
+
+priv fn valid_alias(name: str) -> bool {
+    if name.is_empty() || name == "auto" || name.len() > 240 { return false }
+    let count = 0u64
+    for c in name.chars() {
+        if c != '-' && c != '_' && !std.text.is_alphanumeric(c) { return false }
+        count += 1
+        if count > 60 { return false }
+    }
+    true
+}
+
+priv fn valid_id(model: str) -> bool {
+    if model.is_empty() || model.len() > 600 { return false }
+    let count = 0u64
+    for c in model.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+        count += 1
+        if count > 150 { return false }
+    }
+    true
+}
+
+priv fn identifier(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' { continue }
+        if b != '.' { return false }
+    }
+    s != "." && s != ".."
+}
+
+priv fn valid_kilo(model: str) -> bool {
+    if !model.ends_with(":free") { return false }
+    let base: view str = model[0..model.len() - 5]
+    let parts = base.to_owned().split("/")
+    parts.len() == 2 && identifier(parts[0]) && identifier(parts[1])
+        && std.text.ascii_lower_str(parts[0]) != "nvidia"
+}
+
+priv fn retired(model: str) -> bool {
+    model == "@cf/qwen/qwen3-30b-a3b-fp8" || model == "@cf/meta/llama-3.2-1b-instruct"
+        || model == "@cf/meta/llama-3.2-3b-instruct"
+}
+
+priv fn valid_account(account: str) -> bool {
+    if account.is_empty() { return true }
+    if account.len() != 32 { return false }
+    for i in 0..account.len() {
+        let b = account.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') && !(b >= 'A' && b <= 'F') { return false }
+    }
+    true
+}
+
+pub fn valid_model(m: Model) -> bool {
+    if !valid_alias(m.name) || !valid_id(m.model) || m.daily_requests < 1 || m.daily_requests > 100000 { return false }
+    match m.provider {
+        "groq" | "gemini" | "nvidia" | "sambanova" => true
+        "kilo" => !m.has_key && valid_kilo(m.model)
+        "tokenrouter" => m.model == "deepseek/deepseek-v4.1-flash-1214-free"
+        "openrouter" => m.model.ends_with(":free") || m.model == "openrouter/free"
+        "zai" => m.model == "glm-4.7-flash" || m.model == "glm-4.5-flash"
+        "requesty" => m.model == "google/gemma-4-31b-it" || m.model == "novita/ling-3.1-flash"
+            || m.model == "nvidia/nemotron-3.5-lightning-30b-a3b" || m.model == "nvidia/nemotron-3-ultra-550b-a55b"
+        "cloudflare" => valid_account(m.account) && (retired(m.model) || m.model == "@cf/meta/llama-3.1-8b-instruct-fp8-fast"
+            || m.model == "@cf/openai/gpt-oss-20b" || m.model == "@cf/openai/gpt-oss-120b"
+            || m.model == "@cf/ibm-granite/granite-4.0-h-micro" || m.model == "@cf/google/gemma-4-26b-a4b-it")
+        _ => false
+    }
+}
+
+pub fn valid_models(models: Vec<Model>) -> bool {
+    if models.len() > 100 { return false }
+    let names: Vec<str> = []
+    for model in models {
+        if !valid_model(model) || names.contains(model.name) { return false }
+        names.push(model.name.clone())
+    }
+    true
+}
+
+priv fn credential_available(m: Model, routes: Vec<Route>) -> bool {
+    if m.provider == "cloudflare" && m.account.is_empty() { return false }
+    if m.has_key || m.provider == "kilo" { return true }
+    for other in routes {
+        if other.model.enabled && other.model.has_key && other.model.provider == m.provider
+           && (m.provider != "cloudflare" || other.model.account == m.account) { return true }
+    }
+    false
+}
+
+priv fn ready(m: Model, state: Route, input: Routing) -> bool {
+    if !m.enabled || !state.available || local_remaining(m.daily_requests, state.used) == 0 { return false }
+    if input.live && m.provider == "nvidia" { return false }
+    if m.provider == "cloudflare" && retired(m.model) { return false }
+    if input.expansion && (m.provider == "nvidia" || m.provider == "tokenrouter" || m.provider == "kilo"
+        || (m.provider == "openrouter" && m.model == "openrouter/free")) { return false }
+    if state.provider_until > input.now || state.blocked_route == "${m.provider}:${m.model}" { return false }
+    if state.blocked_route.is_empty() && state.until > input.now { return false }
+    credential_available(m, input.routes)
+}
+
+pub fn route(input: Routing) -> Vec<str> {
+    let result: Vec<str> = []
+    if input.routes.len() > 100 { return result }
+    let names: Vec<str> = []
+    for state in input.routes {
+        if !valid_model(state.model) || names.contains(state.model.name) { return [] }
+        names.push(state.model.name.clone())
+        if state.model.name == input.preferred && ready(state.model, state, input) { result.push(state.model.name.clone()) }
+    }
+    if input.preferred != "auto" && !input.fallback { return result }
+    for state in input.routes {
+        if state.model.name != input.preferred && ready(state.model, state, input) { result.push(state.model.name.clone()) }
+    }
+    result
+}

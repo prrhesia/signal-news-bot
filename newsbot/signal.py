@@ -5,6 +5,7 @@ import uuid
 
 import aiohttp
 
+from . import native
 from .http import read_json
 from .formatting import EXPAND_EMOJI, SignalText, insert_styled, reaction_emoji
 from .moderation import KEEP_REPLIES, REPLY_TTL, arm_reply, valid_target
@@ -20,9 +21,10 @@ class SignalError(Exception):
 def confirmed_result(result, deletion=False):
     if not isinstance(result, dict) or type(result.get("timestamp")) is not int or not 0 < result["timestamp"] < 2**63:
         raise SignalError("Signal did not confirm a message timestamp; inspect group before retrying")
+    outcome = native.receipt(result, deletion)
     recipients = result.get("results", [])
-    if (result.get("errors") or not isinstance(recipients, list) or (deletion and not recipients)
-            or any(not isinstance(r, dict) or r.get("type") not in ({"SUCCESS"} if deletion else {None, "SUCCESS"})
+    if (outcome in (0, 2) or result.get("errors") or not isinstance(recipients, list) or (deletion and not recipients)
+            or any(not isinstance(r, dict) or r.get("type") not in (("SUCCESS",) if deletion else (None, "SUCCESS"))
                    for r in recipients)):
         partial = isinstance(recipients, list) and any(isinstance(r, dict) and r.get("type") == "SUCCESS"
                                                        for r in recipients)

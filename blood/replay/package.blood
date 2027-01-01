@@ -1,0 +1,5 @@
+Package {
+    name: "replay"
+    caps: []
+    deps: [Dep { name: "intake" }, Dep { name: "signalwire" }]
+}

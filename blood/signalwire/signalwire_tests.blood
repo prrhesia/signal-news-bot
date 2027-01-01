@@ -1,0 +1,764 @@
+namespace signalwire.tests
+
+priv fn sample_group_id(fill: u8) -> str {
+    let raw = Vec.filled<u8>(32, fill)
+    std.enc.base64_str(raw.view_of(), .Standard)
+}
+
+priv fn make_group_json(account: str, group_id: str, source: str, ts_ms: i64, body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"account\":")
+    std.json.push_str(mut out, account)
+    out.push_str(",\"envelope\":{\"sourceUuid\":")
+    std.json.push_str(mut out, source)
+    out.push_str(",\"timestamp\":")
+    out.push_i64(ts_ms)
+    out.push_str(",\"dataMessage\":{\"groupInfo\":{\"groupId\":")
+    std.json.push_str(mut out, group_id)
+    out.push_str("},\"message\":")
+    std.json.push_str(mut out, body)
+    out.push_str("}}}")
+    out.to_str() catch { _ => "{}" }
+}
+
+priv fn make_dm_json(account: str, source_uuid: str, ts_ms: i64, body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"account\":")
+    std.json.push_str(mut out, account)
+    out.push_str(",\"envelope\":{\"sourceUuid\":")
+    std.json.push_str(mut out, source_uuid)
+    out.push_str(",\"timestamp\":")
+    out.push_i64(ts_ms)
+    out.push_str(",\"dataMessage\":{\"message\":")
+    std.json.push_str(mut out, body)
+    out.push_str("}}}")
+    out.to_str() catch { _ => "{}" }
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn extract_req_id(body_json: str) -> str {
+    let doc = std.json.Doc.parse(body_json) catch { _ => return "" }
+    match doc.root().get("id") {
+        .Some(n) => n.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn make_rpc_ok(body_json: str, result_json: str) -> signalwire.rpc.TransportOutcome {
+    let req_id = extract_req_id(body_json)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    std.json.push_str(mut out, req_id)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte(125u8)
+    .Response(signalwire.rpc.RawHttpResponse {
+        status: 200
+        body: out.into_vec()
+    })
+}
+
+layer TransportOk: signalwire.rpc.SignalTransport {
+    fn post_rpc(url: str, body_json: str) -> signalwire.rpc.TransportOutcome {
+        let _ = url
+        if body_json.contains("\"listAccounts\"") {
+            return make_rpc_ok(body_json, "[{\"number\":\"+12025550123\",\"aci\":\"aci-1\"}]")
+        }
+        if body_json.contains("\"remoteDelete\"") {
+            return make_rpc_ok(body_json, "{\"timestamp\":1790000000000,\"results\":[{\"type\":\"SUCCESS\"}]}")
+        }
+        make_rpc_ok(body_json, "{\"timestamp\":1790000000123,\"results\":[{\"type\":\"SUCCESS\"}]}")
+    }
+}
+
+layer TransportPartial: signalwire.rpc.SignalTransport {
+    fn post_rpc(url: str, body_json: str) -> signalwire.rpc.TransportOutcome {
+        let _ = url
+        make_rpc_ok(body_json, "{\"timestamp\":1790000000456,\"results\":[{\"type\":\"SUCCESS\"},{\"type\":\"NETWORK_FAILURE\"}]}")
+    }
+}
+
+layer TransportMismatchId: signalwire.rpc.SignalTransport {
+    fn post_rpc(url: str, body_json: str) -> signalwire.rpc.TransportOutcome {
+        let _ = url
+        let _ = body_json
+        .Response(signalwire.rpc.RawHttpResponse {
+            status: 200
+            body: bytes_of("{\"jsonrpc\":\"2.0\",\"id\":\"stale-other-id\",\"result\":{\"timestamp\":1790000000123,\"results\":[{\"type\":\"SUCCESS\"}]}}")
+        })
+    }
+}
+
+layer TransportConnectFail: signalwire.rpc.SignalTransport {
+    fn post_rpc(url: str, body_json: str) -> signalwire.rpc.TransportOutcome {
+        let _ = url
+        let _ = body_json
+        .ConnectFailed("connection refused")
+    }
+}
+
+layer TransportTimeout: signalwire.rpc.SignalTransport {
+    fn post_rpc(url: str, body_json: str) -> signalwire.rpc.TransportOutcome {
+        let _ = url
+        let _ = body_json
+        .Timeout("read timed out")
+    }
+}
+
+test "utf16 offsets and trailing newline trim match python formatting" {
+    let b = signalwire.formatting.MessageBuilder.new()
+    b.add_plain("✅ 🤖 ")
+    b.add("model", .Some(.Monospace))
+    b.blank_line()
+    b.line("Note\n", .Some(.Italic))
+    let msg = b.build()
+    let styles = msg.wire_styles()
+    assert styles.len() == 2
+    assert styles[0] == "5:5:MONOSPACE"
+    assert styles[1] == "11:4:ITALIC"
+    assert msg.has_valid_styles()
+}
+
+test "insert styled shifts and extends utf16 spans" {
+    let b = signalwire.formatting.MessageBuilder.new()
+    b.add("📰 ", .None)
+    b.add("Lead story", .Some(.Bold))
+    b.add(" · ", .None)
+    b.add("Source", .Some(.Italic))
+    let base = b.build()
+    let shifted = signalwire.formatting.insert_styled(base, 0, "⚡ ", .Some(.Bold))?
+    let spans = shifted.wire_styles()
+    assert spans.len() == 3
+    assert spans[0] == "0:2:BOLD"
+    assert spans[1] == "5:10:BOLD"
+    assert spans[2] == "18:6:ITALIC"
+    assert shifted.has_valid_styles()
+
+    let extended = signalwire.formatting.insert_styled(base, 5, "hot ", .None)?
+    let ext_spans = extended.wire_styles()
+    assert ext_spans[0] == "3:14:BOLD"
+    assert ext_spans[1] == "20:6:ITALIC"
+
+    let out_of_bounds = try {
+        signalwire.formatting.insert_styled(base, 999, "x", .None)?
+    } catch {
+        signalwire.formatting.FormattingError.InvalidOffset { .. } => signalwire.formatting.SignalText.plain("err")
+        _ => signalwire.formatting.SignalText.plain("wrong")
+    }
+    assert out_of_bounds.text == "err"
+}
+
+test "duration age notice toggle cleanup hint and reply retention" {
+    assert signalwire.formatting.duration_label(-5) == "0s"
+    assert signalwire.formatting.duration_label(45) == "45s"
+    assert signalwire.formatting.duration_label(3510) == "3,510s (58m 30s)"
+    assert signalwire.formatting.duration_label(90061) == "90,061s (1d 1h 1m 1s)"
+
+    assert signalwire.formatting.article_age(.None, 10000) == "Publication time unknown"
+    assert signalwire.formatting.article_age(.Some(0), 10000) == "Publication time unknown"
+    assert signalwire.formatting.article_age(.Some(10001), 10000) == "Publication time unknown"
+    assert signalwire.formatting.article_age(.Some(9980), 10000) == "Published less than 1 min ago"
+    assert signalwire.formatting.article_age(.Some(9880), 10000) == "Published 2 min ago"
+    assert signalwire.formatting.article_age(.Some(6400), 10000) == "Published 1 hr ago"
+    assert signalwire.formatting.article_age(.Some(200000 - 172800), 200000) == "Published 2 days ago"
+
+    assert signalwire.formatting.toggle(true) == "✅ On"
+    assert signalwire.formatting.toggle(false) == "❌ Off"
+    assert signalwire.formatting.keeps_reply("/summary 12")
+    assert signalwire.formatting.keeps_reply("/WHY")
+    assert !signalwire.formatting.keeps_reply("/status")
+
+    let n = signalwire.formatting.notice("Title", "Hint")
+    let hinted = n.with_cleanup_hint(180)
+    assert hinted.text.ends_with("\n⏳ 3m")
+    assert hinted.has_valid_styles()
+}
+
+test "emoji normalization deduplication and story text splitting" {
+    assert signalwire.formatting.reaction_emoji("🔍") == "🔎"
+    assert signalwire.formatting.reaction_emoji("🔍\u{fe0f}") == "🔎"
+    assert signalwire.formatting.reaction_emoji("👍\u{1F3FB}") == "👍"
+    assert signalwire.formatting.is_expand_reaction("🔍")
+    assert signalwire.formatting.is_expand_reaction("🔎")
+    assert signalwire.formatting.vote_for_reaction("👍\u{1F3FE}") == 1
+    assert signalwire.formatting.vote_for_reaction("👎\u{fe0f}") == -1
+    assert signalwire.formatting.vote_for_reaction("🎉") == 0
+    assert signalwire.formatting.is_mute_reaction("❌\u{fe0f}")
+
+    let parts = Vec.new<str>()
+    parts.push("⚖")
+    parts.push("⚖\u{fe0f}")
+    parts.push("🚨")
+    let uniq = signalwire.formatting.unique_emoji(parts.view_of())
+    assert uniq.len() == 2
+    assert uniq[0] == "⚖\u{fe0f}"
+    assert uniq[1] == "🚨"
+
+    let (emojis, rest) = signalwire.formatting.split_story_text("⚖️🚨🇺🇸 — Judge issues a new court order.")
+    assert emojis.len() == 3
+    assert rest == "Judge issues a new court order."
+
+    let (empty_emojis, unchanged) = signalwire.formatting.split_story_text("Plain headline without emoji")
+    assert empty_emojis.is_empty()
+    assert unchanged == "Plain headline without emoji"
+}
+
+test "inline pagination usage bar and footer edit formatting" {
+    assert signalwire.formatting.format_usage_bar(3, 6, 6) == "🟩🟩🟩⬜⬜⬜"
+    assert signalwire.formatting.format_usage_bar(99, 6, 6) == "🟩🟩🟩🟩🟩🟩"
+    let rows = Vec.new<str>()
+    let long_row = std.text.repeat("a", 650)
+    for _ in 0..5 {
+        rows.push(long_row.clone())
+    }
+    let page1 = signalwire.formatting.format_inline_page("🔄 Feeds", "5 total", rows.view_of(), 1, "/feeds", "hint")?
+    assert page1.fits_inline()
+    assert page1.text.contains("Next: /feeds 2")
+    let page2 = signalwire.formatting.format_inline_page("🔄 Feeds", "5 total", rows.view_of(), 2, "/feeds", "hint")?
+    assert page2.fits_inline()
+    assert page2.text.contains("Page 2")
+
+    let base = signalwire.formatting.MessageBuilder.new()
+    base.line("Headline", .Some(.Bold))
+    base.add("🎯 ", .None)
+    base.add("85", .Some(.Bold))
+    let base_msg = base.build()
+    let footer_end = std.text.char_count(base_msg.text)
+    base.add("\n🕒 ", .None)
+    base.add("2 min ago", .Some(.Bold))
+    let with_age = base.build()
+    let edited = signalwire.formatting.format_edited_footer(with_age, footer_end, true, " (+6)", true)?
+    assert edited.text.contains("🎯 85 (+6)\n🔕 Story muted\n🕒 2 min ago")
+    assert edited.has_valid_styles()
+}
+
+test "scope group id uuid delete target and pairing rules" {
+    let g1 = sample_group_id(1u8)
+    assert signalwire.scope.is_canonical_group_id(g1)
+    assert !signalwire.scope.is_canonical_group_id("not-base64!")
+    assert !signalwire.scope.is_canonical_group_id("AA==")
+    assert !signalwire.scope.is_canonical_group_id(" $g1")
+
+    assert signalwire.scope.normalize_uuid("550E8400-E29B-41D4-A716-446655440000") == .Some("550e8400-e29b-41d4-a716-446655440000")
+    assert signalwire.scope.normalize_uuid("not-a-uuid") == .None
+
+    let now_s: i64 = 1790000000
+    assert signalwire.scope.validate_delete_target("1790000000000", now_s) == .Some(1790000000000)
+    assert signalwire.scope.validate_delete_target("1790000000001", now_s) == .None
+    let too_old = (now_s - 86400) * 1000
+    assert signalwire.scope.validate_delete_timestamp(too_old, now_s) == .None
+    assert signalwire.scope.validate_delete_timestamp(too_old + 1, now_s) == .Some(too_old + 1)
+    assert signalwire.scope.validate_delete_target("+1790000000000", now_s) == .None
+    assert signalwire.scope.validate_delete_target("1790000000000abc", now_s) == .None
+
+    let dir = signalwire.scope.AccountDirectory.new("")
+    let accounts = Vec.new<signalwire.scope.AccountInfo>()
+    accounts.push(signalwire.scope.AccountInfo {
+        number: .Some("+12025550123")
+        aci: .Some("BOT-ACI-1")
+        uuid: .None
+    })
+    assert dir.record_accounts(accounts.view_of()) == .Some("+12025550123")
+    assert dir.matches_account("bot-aci-1")
+    assert !dir.matches_account("+19995550100")
+    assert dir.is_self_source(.None, .Some("bot-aci-1"), .None)
+    let authors = Vec.new<str>()
+    authors.push("BOT-ACI-1")
+    assert dir.owns_any(authors.view_of())
+    assert !dir.needs_discovery(authors.view_of())
+
+    let pair = signalwire.scope.PairState.start("secret-token", 1000)
+    for _ in 0..8 {
+        assert pair.try_pair("wrong-token", "u1", 2000) == .Mismatch
+    }
+    assert pair.try_pair("secret-token", "u1", 2000) == .Exhausted
+    assert pair.approve("secret-token", 2000) == .None
+
+    let pair2 = signalwire.scope.PairState.start("tok-2", 1000)
+    assert pair2.try_pair("tok-2", "admin-uuid", 2000) == .Matched
+    assert pair2.try_pair("tok-2", "other-uuid", 2000) == .Inactive
+    assert pair2.approve("tok-2", 301001) == .None
+    assert pair2.approve("tok-2", 2000) == .Some("admin-uuid")
+
+    let pending: Option<signalwire.scope.PendingConfirm> = .Some(signalwire.scope.PendingConfirm.new("abcd1234", "/group G2 mode live", 1000))
+    assert signalwire.scope.consume_pending_confirm(mut pending, "wrong", 2000) == .None
+    assert pending == .None
+}
+
+test "receipt classification uncertain sends slot ledger and cleanup rules" {
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":123}", false) == .Confirmed { timestamp_ms: 123, recipient_count: 0 }
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":123,\"results\":[{\"type\":\"SUCCESS\"}]}", true) == .Confirmed { timestamp_ms: 123, recipient_count: 1 }
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":123,\"results\":[{\"type\":null}]}", false) == .Confirmed { timestamp_ms: 123, recipient_count: 1 }
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":123,\"results\":[{\"type\":null}]}", true) is .Uncertain { .. }
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":123,\"results\":[]}", true) is .Uncertain { .. }
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":\"123\"}", false) is .Uncertain { timestamp_ms: .None, .. }
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":123.0}", false) is .Uncertain { timestamp_ms: .None, .. }
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":true}", false) is .Uncertain { timestamp_ms: .None, .. }
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":123,\"errors\":[\"boom\"]}", false) is .Uncertain { timestamp_ms: .Some(123), .. }
+    assert signalwire.receipt.classify_receipt_json("{\"timestamp\":123,\"errors\":[]}", false) is .Confirmed { .. }
+
+    let partial = signalwire.receipt.classify_receipt_json(
+        "{\"timestamp\":1790000000000,\"results\":[{\"type\":\"SUCCESS\"},{\"type\":\"NETWORK_FAILURE\"}]}"
+        false
+    )
+    assert partial == .Partial { timestamp_ms: 1790000000000, succeeded: 1, failed: 1 }
+    let partial_slot = signalwire.receipt.decide_send_slot(partial)
+    assert partial_slot.item_state == .Uncertain
+    assert !partial_slot.release_slot
+    assert partial_slot.record_receipt
+    assert !partial_slot.retry_automatically
+
+    let not_sent_slot = signalwire.receipt.decide_send_slot(.NotSent { reason: "refused" })
+    assert not_sent_slot.release_slot
+    assert !not_sent_slot.record_receipt
+    assert !not_sent_slot.retry_automatically
+
+    let partial_cleanup = signalwire.receipt.decide_reply_cleanup(partial, "/status", true, true, 1790000000, 180)
+    assert partial_cleanup.schedule_cleanup
+    assert partial_cleanup.partial_warning
+    assert partial_cleanup.due_ms == .Some(1790000180000)
+
+    let kept_cleanup = signalwire.receipt.decide_reply_cleanup(partial, "/summary", true, true, 1790000000, 180)
+    assert !kept_cleanup.schedule_cleanup
+
+    let edit_decision = signalwire.receipt.decide_edit_outcome(partial)
+    assert !edit_decision.confirmed
+    assert edit_decision.mark_failed
+    assert edit_decision.target_to_index_ms == .Some(1790000000000)
+
+    assert signalwire.receipt.decide_delete_state(partial) == "unconfirmed"
+    assert signalwire.receipt.decide_delete_state(.Confirmed { timestamp_ms: 1, recipient_count: 1 }) == "accepted"
+
+    let ledger = signalwire.receipt.SendAttemptLedger.new()
+    let g = sample_group_id(5u8)
+    let .Some((s1, u1)) = ledger.reserve(g, "+12025550123", 1, 1, false, 10000) else { assert false }
+    assert u1 == 0
+    assert ledger.reserve(g, "+12025550123", 2, 1, false, 10001) == .None
+    let _ = ledger.finish(s1, .NotSent { reason: "down" }, 10001)
+    assert ledger.used_in_window(g, "+12025550123", 10001) == 0
+    let .Some((s2, _)) = ledger.reserve(g, "+12025550123", 2, 1, false, 10002) else { assert false }
+    let _ = ledger.finish(s2, .Uncertain { timestamp_ms: .None, reason: "timeout" }, 10002)
+    assert ledger.used_in_window(g, "+12025550123", 13601) == 1
+    assert ledger.used_in_window(g, "+12025550123", 13602) == 0
+}
+
+test "rpc request building guards and transport outcomes" {
+    let list_req = signalwire.rpc.build_list_accounts_request("req-1")
+    assert !list_req.body_json.contains("\"account\"")
+    assert list_req.body_json.contains("\"method\":\"listAccounts\"")
+
+    let g = sample_group_id(7u8)
+    let scope = signalwire.scope.SignalScope { group_id: g.clone(), account_selector: "+12025550123" }
+    let msg = signalwire.formatting.notice("Alert \"quoted\"", "Details")
+    let send_req = signalwire.rpc.SendGroupRequest {
+        group_id: g.clone()
+        message: msg.clone()
+        attachments: Vec.filled<str>(1, "/tmp/photo.jpg")
+        edit_timestamp_ms: .Some(1790000000000)
+        quote: .Some(signalwire.rpc.QuoteRef {
+            timestamp_ms: 1790000000000
+            author: "bot-aci"
+            message: "Original"
+        })
+    }
+    let built = signalwire.rpc.build_send_group_request("req-2", scope, "+12025550123", false, send_req)?
+    assert built.body_json.contains("\"textStyle\":")
+    assert built.body_json.contains("\"attachment\":[\"/tmp/photo.jpg\"]")
+    assert built.body_json.contains("\"noUrgent\":true")
+    assert built.body_json.contains("\"quoteTimestamp\":1790000000000")
+
+    let blocked_disabled = try {
+        let _ = signalwire.rpc.build_send_group_request("req-3", scope, "+12025550123", true, send_req.clone())?
+        false
+    } catch {
+        signalwire.rpc.WireError.InactiveDestination { .. } => true
+        _ => false
+    }
+    assert blocked_disabled
+
+    let dm_req = signalwire.rpc.build_send_dm_request("req-4", "+12025550123", signalwire.rpc.SendDmRequest {
+        recipient: "550e8400-e29b-41d4-a716-446655440000"
+        message: std.text.repeat("x", 4000)
+    })?
+    assert dm_req.body_json.contains("\"recipient\":[\"550e8400-e29b-41d4-a716-446655440000\"]")
+    assert dm_req.body_json.len() < 3700
+
+    let err_bytes = bytes_of("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"error\":{\"code\":-1,\"message\":\"secret internal detail\"}}")
+    let sanitized = try {
+        let _ = signalwire.rpc.parse_rpc_response_bytes(err_bytes.view_of(), 200)?
+        ""
+    } catch {
+        signalwire.rpc.WireError.RpcError { message, .. } => message
+        _ => ""
+    }
+    assert !sanitized.contains("secret")
+    assert sanitized.contains("inspect signal-cli")
+
+    provide { TransportOk } {
+        let accounts = signalwire.rpc.call_list_accounts("http://127.0.0.1:7583/", "id-1")?
+        assert signalwire.rpc.resolve_single_account(accounts.view_of())? == "+12025550123"
+        let sent = signalwire.rpc.call_send_command_reply(
+            "http://127.0.0.1:7583/"
+            "id-2"
+            scope
+            "+12025550123"
+            false
+            "/status"
+            signalwire.formatting.notice("Status", "OK")
+            true
+            true
+            1790000001
+        )
+        assert sent.delivery is .Confirmed { .. }
+        assert sent.cleanup.schedule_cleanup
+        assert sent.sent_message.text.ends_with("\n⏳ 3m")
+        let del = signalwire.rpc.call_remote_delete(
+            "http://127.0.0.1:7583/"
+            "id-3"
+            scope
+            "+12025550123"
+            false
+            signalwire.rpc.RemoteDeleteRequest {
+                group_id: g.clone()
+                target_timestamp_ms: 1790000000000
+                author_account: "+12025550123"
+            }
+            1790000001
+        )
+        assert del is .Confirmed { .. }
+    }
+    provide { TransportPartial } {
+        let partial = signalwire.rpc.call_send_group("http://127.0.0.1:7583", "id-4", scope, "+12025550123", false, send_req)
+        assert partial is .Partial { .. }
+    }
+    provide { TransportConnectFail } {
+        let not_sent = signalwire.rpc.call_send_group("http://127.0.0.1:7583", "id-5", scope, "+12025550123", false, send_req)
+        assert not_sent is .NotSent { .. }
+    }
+    provide { TransportTimeout } {
+        let uncertain = signalwire.rpc.call_send_group("http://127.0.0.1:7583", "id-6", scope, "+12025550123", false, send_req)
+        assert uncertain is .Uncertain { .. }
+    }
+}
+
+test "sse parser handles split crlf utf8 keepalives and disconnect state" {
+    let parser = signalwire.sse.SseParser.new()
+    parser.on_connect()
+    let raw = ": keepalive\r\nid: ev-42\r\ndata: {\"msg\":\"🔎 ok\"}\r\ndata: line2\r\n\r\n"
+    let raw_bytes = bytes_of(raw)
+    let events = Vec.new<signalwire.sse.SseEvent>()
+    for i in 0..raw_bytes.len() {
+        let single = raw_bytes.view_of()[i..i + 1]
+        let emitted = parser.feed(single)
+        for ev in move emitted {
+            events.push(ev)
+        }
+    }
+    assert events.len() == 1
+    assert events[0].event_id == .Some("ev-42")
+    assert events[0].data == "{\"msg\":\"🔎 ok\"}\nline2"
+    assert parser.last_event_header() == .Some("ev-42")
+
+    let _ = parser.feed(bytes_of("id: ev-99\ndata: partial").view_of())
+    parser.on_disconnect()
+    assert !parser.connected
+    assert parser.last_event_header() == .Some("ev-42")
+    let after = parser.feed(bytes_of("\n\n").view_of())
+    assert after.is_empty()
+}
+
+test "inbound group routing anti replay reactions and self echo protection" {
+    let g1 = sample_group_id(10u8)
+    let scope = signalwire.scope.SignalScope { group_id: g1.clone(), account_selector: "+12025550123" }
+    let accounts = signalwire.scope.AccountDirectory.new("+12025550123")
+    let list = Vec.new<signalwire.scope.AccountInfo>()
+    list.push(signalwire.scope.AccountInfo { number: .Some("+12025550123"), aci: .Some("bot-aci"), uuid: .None })
+    let _ = accounts.record_accounts(list.view_of())
+    let replay = signalwire.sse.ReplayGuard.new()
+    let now_ms: i64 = 1790000000000
+
+    let out_wrap = std.bytes.Bytes.new()
+    out_wrap.push_str("{\"params\":{\"result\":")
+    out_wrap.push_str("{\"account\":\"+12025550123\",\"envelope\":{\"sourceUuid\":\"user-1\",\"timestamp\":1789999995000,\"dataMessage\":{\"groupInfo\":{\"groupId\":\"")
+    out_wrap.push_str(g1)
+    out_wrap.push_str("\"},\"message\":\"/WHY check\",\"quote\":{\"id\":1789999990000,\"author\":\"bot-aci\"}}}}}}")
+    let wrapped_json = out_wrap.to_str() catch { _ => "{}" }
+    let first = signalwire.sse.parse_and_check_group_event(wrapped_json, scope, accounts, false, false, now_ms, mut replay)
+    match first {
+        .Accepted(.GroupCommand { command, quote, .. }) => {
+            assert command == "/why"
+            assert quote is .Some(_)
+        }
+        _ => assert false
+    }
+    let dup = signalwire.sse.parse_and_check_group_event(wrapped_json, scope, accounts, false, false, now_ms, mut replay)
+    assert dup == .Dropped(.DuplicateReplay)
+
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("{\"account\":\"+12025550123\",\"envelope\":{\"sourceUuid\":\"user-1\",\"timestamp\":1789999995000,\"dataMessage\":{\"groupInfo\":{\"groupId\":\"")
+    rx.push_str(g1)
+    rx.push_str("\"},\"reaction\":{\"emoji\":\"🔍\",\"remove\":true,\"targetSentTimestamp\":1789999990000,\"targetAuthorUuid\":\"bot-aci\"}}}}")
+    let rx_json = rx.to_str() catch { _ => "{}" }
+    match signalwire.sse.parse_and_check_group_event(rx_json, scope, accounts, false, false, now_ms, mut replay) {
+        .Accepted(.GroupReaction { reaction, .. }) => {
+            assert reaction.is_remove == .Some(true)
+        }
+        _ => assert false
+    }
+
+    let self_echo = make_group_json("+12025550123", g1, "BOT-ACI", now_ms - 1000, "/pause")
+    assert signalwire.sse.parse_and_check_group_event(self_echo, scope, accounts, false, false, now_ms, mut replay) == .Dropped(.SelfEcho)
+
+    let foreign = make_group_json("+19995550000", g1, "user-2", now_ms - 1000, "/pause")
+    assert signalwire.sse.parse_and_check_group_event(foreign, scope, accounts, false, false, now_ms, mut replay) == .Dropped(.AccountMismatch)
+
+    let stale = make_group_json("+12025550123", g1, "user-2", now_ms - 600001, "/pause")
+    assert signalwire.sse.parse_and_check_group_event(stale, scope, accounts, false, false, now_ms, mut replay) == .Dropped(.StaleOrFuture)
+    assert signalwire.sse.parse_and_check_group_event("{\"envelope\":{\"receiptMessage\":{}}}", scope, accounts, false, false, now_ms, mut replay) == .Dropped(.MissingDataMessage)
+}
+
+test "hub routing enforces group membership pairing dm window rate limit and replay" {
+    let g1 = sample_group_id(11u8)
+    let g2 = sample_group_id(12u8)
+    let admin_uuid = "550e8400-e29b-41d4-a716-446655440000"
+    let accounts = signalwire.scope.AccountDirectory.new("+12025550123")
+    let groups = Vec.new<signalwire.scope.GroupRouteConfig>()
+    groups.push(signalwire.scope.GroupRouteConfig {
+        profile_id: "G1"
+        scope: signalwire.scope.SignalScope { group_id: g1.clone(), account_selector: "+12025550123" }
+        enabled: true
+        removed: false
+        members_enabled: false
+        topic_feedback: true
+        story_mute: true
+        reply_cleanup: false
+        maintenance: false
+    })
+    let admin = signalwire.scope.AdminConfig.new(false, "")
+    admin.pair = .Some(signalwire.scope.PairState.start("pair-secret", 1790000000000))
+    let replay = signalwire.sse.ReplayGuard.new()
+    let now_ms: i64 = 1790000000000
+
+    assert signalwire.sse.route_hub_event(
+        make_group_json("+12025550123", g2, admin_uuid, now_ms, "/pause")
+        groups.view_of(), accounts, mut admin, now_ms, mut replay
+    ) == .Dropped(.UnregisteredGroup)
+
+    assert signalwire.sse.route_hub_event(
+        make_group_json("+12025550123", g1, admin_uuid, now_ms, "/pause")
+        groups.view_of(), accounts, mut admin, now_ms, mut replay
+    ) == .Dropped(.MembersDisabled)
+
+    assert signalwire.sse.route_hub_event(
+        make_group_json("+12025550123", g1, admin_uuid, now_ms, "/pair pair-secret")
+        groups.view_of(), accounts, mut admin, now_ms, mut replay
+    ) == .Dropped(.MembersDisabled)
+
+    match signalwire.sse.route_hub_event(
+        make_dm_json("+12025550123", "550E8400-E29B-41D4-A716-446655440000", now_ms, "/pair pair-secret")
+        groups.view_of(), accounts, mut admin, now_ms, mut replay
+    ) {
+        .Accepted(.AdminPairAttempt { source_uuid, .. }) => assert source_uuid == admin_uuid
+        _ => assert false
+    }
+    assert admin.approve_pair("pair-secret", now_ms + 1000) == .Some(admin_uuid.clone())
+
+    let dm_stale = make_dm_json("+12025550123", admin_uuid, now_ms - 120001, "/pause all")
+    assert signalwire.sse.route_hub_event(dm_stale, groups.view_of(), accounts, mut admin, now_ms, mut replay) == .Dropped(.StaleOrFuture)
+
+    let dm_cmd = make_dm_json("+12025550123", admin_uuid, now_ms, "/pause all")
+    let gen = match signalwire.sse.route_hub_event(dm_cmd, groups.view_of(), accounts, mut admin, now_ms, mut replay) {
+        .Accepted(.AdminCommand { generation, command, .. }) => {
+            assert command == "/pause"
+            generation
+        }
+        _ => {
+            assert false
+            0u64
+        }
+    }
+    assert signalwire.sse.route_hub_event(
+        make_dm_json("+12025550123", admin_uuid, now_ms + 500, "/status")
+        groups.view_of(), accounts, mut admin, now_ms + 500, mut replay
+    ) == .Dropped(.RateLimited)
+    assert signalwire.sse.route_hub_event(
+        make_dm_json("+12025550123", admin_uuid, now_ms, "/pause all")
+        groups.view_of(), accounts, mut admin, now_ms + 2000, mut replay
+    ) == .Dropped(.DuplicateReplay)
+
+    assert signalwire.scope.recheck_admin_dispatch(admin, accounts, admin_uuid, "+12025550123", gen)
+    admin.revoke()
+    assert !signalwire.scope.recheck_admin_dispatch(admin, accounts, admin_uuid, "+12025550123", gen)
+}
+
+test "replay guard fails closed when saturated with fresh entries" {
+    let g = signalwire.sse.ReplayGuard.with_limits(2, 604800)
+    assert g.claim("a", 1000)
+    assert g.claim("b", 1001)
+    assert !g.claim("c", 1601)
+    assert g.contains("a")
+    assert g.claim("c", 2201)
+    assert !g.contains("a")
+    assert g.contains("b")
+    assert g.contains("c")
+}
+
+test "second loop regressions replay skew rpc id account binding sse and bounds" {
+    let g_skew = signalwire.sse.ReplayGuard.with_limits(2, 604800)
+    assert g_skew.claim_with_event("future", 1000, 1599)
+    assert g_skew.claim_with_event("other", 1000, 1000)
+    assert !g_skew.claim_with_event("too-early", 2200, 2200)
+    assert g_skew.claim_with_event("flood", 2201, 2201)
+    assert g_skew.contains("future")
+    assert !g_skew.contains("other")
+    assert g_skew.claim_with_event("after", 2800, 2800)
+    assert !g_skew.contains("future")
+
+    let grp = sample_group_id(21u8)
+    let pinned_scope = signalwire.scope.SignalScope { group_id: grp.clone(), account_selector: "+12025550123" }
+    let send_req = signalwire.rpc.SendGroupRequest.text(grp.clone(), signalwire.formatting.SignalText.plain("hi"))
+    let mismatched_account = try {
+        let _ = signalwire.rpc.build_send_group_request("req-a", pinned_scope.clone(), "+19995550100", false, send_req.clone())?
+        false
+    } catch {
+        signalwire.rpc.WireError.InactiveDestination { .. } => true
+        _ => false
+    }
+    assert mismatched_account
+    let mismatched_del = try {
+        let _ = signalwire.rpc.build_remote_delete_request(
+            "req-d"
+            pinned_scope.clone()
+            "+19995550100"
+            false
+            signalwire.rpc.RemoteDeleteRequest { group_id: grp.clone(), target_timestamp_ms: 1790000000000, author_account: "+19995550100" }
+            1790000000
+        )?
+        false
+    } catch {
+        signalwire.rpc.WireError.ScopeChanged => true
+        _ => false
+    }
+    assert mismatched_del
+
+    provide { TransportMismatchId } {
+        let bad_id = signalwire.rpc.call_send_group("http://127.0.0.1:7583", "req-want", pinned_scope.clone(), "+12025550123", false, send_req)
+        assert bad_id is .Uncertain { .. }
+        let bad_list = try {
+            let _ = signalwire.rpc.call_list_accounts("http://127.0.0.1:7583", "req-want")?
+            false
+        } catch {
+            signalwire.rpc.WireError.ResponseIdMismatch { .. } => true
+            _ => false
+        }
+        assert bad_list
+    }
+    let missing_id = signalwire.rpc.parse_receipt_response_for(
+        bytes_of("{\"jsonrpc\":\"2.0\",\"result\":{\"timestamp\":123}}").view_of(), 200, false, .Some("r1")
+    )
+    assert missing_id is .Uncertain { .. }
+    let num_id = signalwire.rpc.parse_receipt_response_for(
+        bytes_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"timestamp\":123}}").view_of(), 200, false, .Some("1")
+    )
+    assert num_id is .Uncertain { .. }
+
+    let parser = signalwire.sse.SseParser.with_limits(2000, 3)
+    let bad_comment = Vec.new<u8>()
+    bad_comment.push(58u8)
+    bad_comment.push(0xFFu8)
+    bad_comment.push(10u8)
+    let _ = parser.feed(bad_comment.view_of())
+    let valid_ev = parser.feed(bytes_of("data: {\"ok\":true}\n\n").view_of())
+    assert valid_ev.len() == 1
+    assert valid_ev[0].data == "{\"ok\":true}"
+    let too_many_empty = parser.feed(bytes_of("data:\ndata:\ndata:\ndata:\n\n").view_of())
+    assert too_many_empty.is_empty()
+    let recovered = parser.feed(bytes_of("data: after\n\n").view_of())
+    assert recovered.len() == 1
+
+    let accts = signalwire.scope.AccountDirectory.new("+12025550123")
+    let r = signalwire.sse.ReplayGuard.new()
+    let no_acct_json = "{\"envelope\":{\"sourceUuid\":\"u1\",\"timestamp\":1790000000000,\"dataMessage\":{\"groupInfo\":{\"groupId\":\""
+    let out_no = std.bytes.Bytes.new()
+    out_no.push_str(no_acct_json)
+    out_no.push_str(grp)
+    out_no.push_str("\"},\"message\":\"/status\"}}}")
+    let strict_drop = signalwire.sse.parse_and_check_group_event_strict(
+        out_no.to_str() catch { _ => "{}" }, pinned_scope.clone(), accts, false, false, 1790000000000, mut r
+    )
+    assert strict_drop == .Dropped(.AccountMismatch)
+
+    let huge_ttl = signalwire.receipt.decide_reply_cleanup(
+        .Confirmed { timestamp_ms: 1790000000000, recipient_count: 1 }
+        "/status", true, true, 1790000000, std.i64.MAX
+    )
+    assert !huge_ttl.schedule_cleanup
+
+    assert signalwire.formatting.format_usage_bar(std.u64.MAX, std.u64.MAX, 6) == "🟩🟩🟩🟩🟩🟩"
+    assert signalwire.formatting.format_usage_bar(std.u64.MAX - 1, std.u64.MAX, 6) == "🟩🟩🟩🟩🟩🟩"
+    let big_rows = Vec.new<str>()
+    big_rows.push(std.text.repeat("z", 2600))
+    let bounded_page = signalwire.formatting.format_inline_page(
+        "Title", "Stats", big_rows.view_of(), 1, "/feeds-very-long-command-prefix", "a very long footer hint that exceeds sixty bytes by quite a wide margin"
+    )?
+    assert bounded_page.fits_inline()
+
+    let bad_span = signalwire.formatting.SignalText {
+        text: "🤖 ok"
+        styles: Vec.filled<signalwire.formatting.StyleSpan>(1, signalwire.formatting.StyleSpan { start: 1, length: 1, style: .Bold })
+    }
+    assert !bad_span.has_valid_styles()
+
+    let pair = signalwire.scope.PairState.start("t", 1000)
+    assert pair.try_pair("t", "550E8400-E29B-41D4-A716-446655440000", 2000) == .Matched
+    assert pair.approve("t", 301000) == .None
+    let admin = signalwire.scope.AdminConfig.new(true, "550E8400-E29B-41D4-A716-446655440000")
+    assert admin.is_authorized("550e8400-e29b-41d4-a716-446655440000")
+
+    let ledger = signalwire.receipt.SendAttemptLedger.new()
+    let .Some((slot_id, _)) = ledger.reserve(grp.clone(), "BOT-ACI-1", 1, 1, false, 10000) else { assert false }
+    let _ = ledger.finish(slot_id, .Confirmed { timestamp_ms: 10000000, recipient_count: 1 }, 10000)
+    let aliases = Vec.new<str>()
+    aliases.push("bot-aci-1")
+    aliases.push("+12025550123")
+    assert ledger.used_in_window_with_aliases(grp.clone(), "+12025550123", aliases.view_of(), 10010) == 1
+    assert ledger.used_in_window(grp, "bot-aci-1", 10010) == 1
+
+    assert signalwire.formatting.emoji_parts(std.text.repeat("📰", 65)) == .None
+    assert signalwire.formatting.emoji_parts("‼") == .None
+    assert signalwire.formatting.emoji_parts("⁉") == .None
+    assert signalwire.formatting.emoji_parts("ℹ") == .None
+    assert signalwire.formatting.emoji_parts("〰") == .None
+    assert signalwire.formatting.emoji_parts("〽") == .None
+    assert signalwire.formatting.emoji_parts("📰\u{1F1E6}\u{1F1FA}") is .Some(_)
+    assert signalwire.formatting.emoji_parts("\u{1F100}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2308}") == .None
+    assert signalwire.formatting.emoji_parts("\u{230B}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2320}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2329}") == .None
+    assert signalwire.formatting.emoji_parts("\u{237C}") == .None
+    assert signalwire.formatting.emoji_parts("\u{239B}") == .None
+    assert signalwire.formatting.emoji_parts("\u{23B3}") == .None
+    assert signalwire.formatting.emoji_parts("\u{23DC}") == .None
+    assert signalwire.formatting.emoji_parts("\u{23E1}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2307}") is .Some(_)
+    assert signalwire.formatting.emoji_parts("\u{231A}") is .Some(_)
+    assert signalwire.formatting.emoji_parts("\u{23E9}") is .Some(_)
+    assert signalwire.formatting.emoji_parts("\u{2768}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2793}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2764}") is .Some(_)
+    assert signalwire.formatting.emoji_parts("\u{2794}") is .Some(_)
+    assert signalwire.formatting.emoji_parts("\u{2B30}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2B44}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2B47}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2B4C}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2B74}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2B96}") == .None
+    assert signalwire.formatting.emoji_parts("\u{2B2F}") is .Some(_)
+    assert signalwire.formatting.emoji_parts("\u{2B45}") is .Some(_)
+    assert signalwire.formatting.emoji_parts("\u{2B50}") is .Some(_)
+    assert signalwire.formatting.emoji_parts("\u{2B97}") is .Some(_)
+}

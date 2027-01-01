@@ -73,6 +73,23 @@ select_signal_runtime "$ROOT/current/runtime.env" invalid
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must be native or jvm", result.stderr)
 
+    def test_failed_manual_restore_leaves_both_services_stopped(self):
+        script = (Path(__file__).resolve().parents[1] / "scripts" / "newsbotctl").read_text()
+        rollback = script.split("  rollback)\n", 1)[1].split("    ;;", 1)[0]
+        result = self.shell("""
+set -- old --confirm
+mkdir -p "$BACKUPS/old"
+touch "$BACKUPS/old/complete"
+lock_admin() { :; }
+stop_services() { echo stop; }
+start_services() { echo start; }
+snapshot_data() { echo snapshot; }
+restore_snapshot() { echo restore; return 1; }
+ready_check() { echo ready; }
+""" + rollback)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.splitlines(), ["stop", "snapshot", "restore"])
+
     def test_snapshot_restore_preserves_keys_history_and_pauses_news(self):
         result = self.shell("""
 snapshot_data test

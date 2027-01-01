@@ -1,5 +1,7 @@
 # Operation, updates and recovery
 
+See [Crimson 1.2.1](CRIMSON.md) for watched feeds, native ranking and optional providers. Existing Debian 13 JVM installations should use the [Crimson upgrade guide](CRIMSON-UPGRADE.md).
+
 [Nexus group management, administrator pairing and provider sharing](NEXUS.md)
 
 ## Normal commands (root on the VPS)
@@ -347,10 +349,10 @@ pre-analysis skips and direct forwards don't have that input record.
 
 ```bash
 cd /root &&
-  sha256sum -c signal-news-bot-1.1.7.tar.gz.sha256 &&
-  mkdir newsbot-update-1.1.7 &&
-  tar -xzf signal-news-bot-1.1.7.tar.gz -C newsbot-update-1.1.7 &&
-  env SIGNAL_RUNTIME=jvm newsbotctl update /root/newsbot-update-1.1.7/signal-news-bot &&
+  sha256sum -c signal-news-bot-1.2.1.tar.gz.sha256 &&
+  mkdir newsbot-update-1.2.1 &&
+  tar -xzf signal-news-bot-1.2.1.tar.gz -C newsbot-update-1.2.1 &&
+  env SIGNAL_RUNTIME=jvm newsbotctl update /root/newsbot-update-1.2.1/signal-news-bot &&
   newsbotctl doctor &&
   cat /opt/signal-news-bot/current/VERSION
 ```

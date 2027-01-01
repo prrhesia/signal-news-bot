@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.1 — 🩸 Crimson
+
+- Add optional [custom OpenAI-compatible providers](PROVIDERS.md#custom-providers) with a dedicated key, model ID, JSON mode, priority and daily cap. Test a disabled route with a synthetic article from the G1 dashboard.
+- Isolate keys per endpoint and share custom budgets by hostname. Existing provider selections remain unchanged.
+- Support the [Debian 13 JVM upgrade](CRIMSON-UPGRADE.md) from 1.2.0, 1.1.7 and 1.1.6.
+
+## 1.2.0 — 🩸 Crimson
+
+- Prioritize feeds with `/watch ID on` and inspect why recent items did or did not post with `/watch ID`.
+- Shorten idle queue pickup, merge per-feed SQLite commits, and optimize editorial retrieval. Add native Blood workers (`newsbot/crimson-rank` and `newsbot/crimson-service`) for ranking, feed intake (Atom/social HTML with safe `feedparser` fallback), queue selection, budget evaluation, decision/routing/feedback helpers, command parsing, and Signal receipt validation.
+- Add optional TokenRouter DeepSeek Flash 1214 and anonymous Kilo free model support with percent/base64 credential-echo checks (keys ≥ 8 chars) and obfuscated-IPv4/control-character URL/model validation.
+- See [Crimson](CRIMSON.md) for scope and [Debian 13 upgrade](CRIMSON-UPGRADE.md) for the existing JVM path.
+
 ## 1.1.7 — Nexus
 
 - Run independent group profiles with one account, listener, dashboard and provider budget. Pair a private administrator and set equal, ranked or custom shares.

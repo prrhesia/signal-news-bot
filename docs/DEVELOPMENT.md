@@ -1,5 +1,7 @@
 # Codebase and verification
 
+See [Crimson 1.2.1](CRIMSON.md) for watched feeds, native ranking and optional providers. Existing Debian 13 JVM installations should use the [Crimson upgrade guide](CRIMSON-UPGRADE.md).
+
 Runtime code deliberately uses a small Python stack: aiohttp, feedparser,
 BeautifulSoup, defusedxml, Jinja2 and Pillow. No frontend build, Node process, database
 server, local LLM, Docker or coding-agent framework is required.

@@ -1,0 +1,53 @@
+namespace editor
+
+@derive(std.Json)
+pub struct Preference {
+    pub shared: u64
+    pub net: i64
+    pub age_seconds: f64
+}
+
+@derive(std.Json)
+pub struct Feedback {
+    pub tokens: u64
+    pub weight: i64
+    pub preferences: Vec<Preference>
+}
+
+pub fn weighted_feedback(net: i64, weight: i64) -> i64 {
+    if weight <= 0 { return 0 }
+    std.num.clamp(std.num.clamp(net, -10i64, 10i64) * std.num.min(weight, 10i64), -10i64, 10i64)
+}
+
+priv fn nearest_even(value: f64) -> i64 {
+    if value >= 10.0 { return 10 }
+    if value <= -10.0 { return -10 }
+    let whole = value.to_i64()
+    let fraction = value - whole.to_f64()
+    if fraction > 0.5 || (fraction == 0.5 && whole % 2 != 0) { return whole + 1 }
+    if fraction < -0.5 || (fraction == -0.5 && whole % 2 != 0) { return whole - 1 }
+    whole
+}
+
+pub fn preference_delta(input: Feedback) -> i64 {
+    if input.tokens < 2 || input.preferences.len() > 150 { return 0 }
+    let total = 0.0f64
+    for prior in input.preferences {
+        if prior.shared >= 2 && prior.shared <= input.tokens && prior.shared.to_f64() / input.tokens.to_f64() >= 0.34
+           && prior.age_seconds >= 0.0 && prior.age_seconds < 604800.0 {
+            total += weighted_feedback(prior.net, input.weight).to_f64() * (1.0 - prior.age_seconds / 604800.0)
+        }
+    }
+    nearest_even(total)
+}
+
+pub fn update_vote(previous: i64, previous_at: i64, at: i64, emoji: str, remove: bool) -> i64 {
+    if at <= previous_at { return previous }
+    let vote: i64 = match emoji {
+        "👍" => 1
+        "👎" => -1
+        _ => 0
+    }
+    if remove && (vote == 0 || (previous != 0 && previous != vote)) { return previous }
+    if remove { 0 } else { vote }
+}
